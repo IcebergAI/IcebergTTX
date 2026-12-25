@@ -45,7 +45,7 @@ dependencies = [
     # not through the httpx outbound-proxy layer (#97).
     "aiosmtplib>=3.0",
     # Revision c7d8e9f0a1b2 installs this package's SQL. Review migrations before a bump.
-    "procrastinate==3.10.0",
+    "procrastinate==3.12.0",
     "psycopg[binary]>=3.3.4",
 ]
 
