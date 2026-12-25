@@ -42,6 +42,9 @@ def _canonical_scenario_definition(definition: ScenarioDefinition) -> dict[str, 
     content = definition.model_dump(mode="json")
     for inject in content.get("injects", []):
         inject["target_teams"] = sorted(inject.get("target_teams") or [])
+        # Keep unlabelled launches byte-compatible with snapshots predating story time.
+        if inject.get("scenario_time_offset_minutes") is None:
+            inject.pop("scenario_time_offset_minutes", None)
     return content
 
 
@@ -220,6 +223,11 @@ async def build_launch_content(
                 "group_id": inject.group_id,
                 "sequence_order": inject.sequence_order,
                 "release_offset_minutes": inject.release_offset_minutes,
+                **(
+                    {"scenario_time_offset_minutes": inject.scenario_time_offset_minutes}
+                    if inject.scenario_time_offset_minutes is not None
+                    else {}
+                ),
                 "attachment": await _attachment_snapshot(inject),
             }
         )

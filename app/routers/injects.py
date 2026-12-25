@@ -8,16 +8,17 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.datastructures import UploadFile
 
 from app.database import get_session
 from app.dependencies import get_current_user, require_role
-from app.models.exercise import ExerciseState
+from app.models.exercise import Exercise, ExerciseState
 from app.models.inject import Inject, InjectState
 from app.models.user import User, UserRole
+from app.scenario_time import ScenarioMinutes
 from app.schemas.api import InjectPublic
 from app.services import audit_service
 from app.services.access_control import (
@@ -91,6 +92,7 @@ class CreateInjectRequest(BaseModel):
     target_teams: list[str] | None = None
     group_id: str | None = None
     sequence_order: int = 0
+    scenario_time_offset_minutes: ScenarioMinutes | None = None
 
 
 def _safe_filename(filename: str | None) -> str:
@@ -128,6 +130,10 @@ async def _request_body_and_attachment(
     ]
     if not target_teams:
         target_teams = _parse_target_teams(form.get("target_teams"))
+    # Only multipart fields arrive as text. Keep the JSON contract strictly integer.
+    minutes = str(form.get("scenario_time_offset_minutes") or "").strip()
+    if minutes and not re.fullmatch(r"[+-]?[0-9]+", minutes):
+        raise ValueError("scenario_time_offset_minutes must be a whole number of minutes")
     body = CreateInjectRequest(
         title=str(form.get("title") or ""),
         content=str(form.get("content") or ""),
@@ -135,6 +141,7 @@ async def _request_body_and_attachment(
         target_teams=target_teams or None,
         group_id=str(form.get("group_id") or "") or None,
         sequence_order=int(str(form.get("sequence_order") or "0")),
+        scenario_time_offset_minutes=int(minutes) if minutes else None,
     )
     attachment = form.get("attachment")
     if not isinstance(attachment, UploadFile) or not attachment.filename:
@@ -271,6 +278,7 @@ async def create(
             target_teams=target_teams,
             group_id=group_id,
             sequence_order=body.sequence_order,
+            scenario_time_offset_minutes=body.scenario_time_offset_minutes,
             attachment=attachment_meta,
             created_during_run=exercise.state != ExerciseState.draft,
         )
@@ -387,6 +395,56 @@ async def release(
     return await inject_payload(session, released, include_progression=True)
 
 
+async def _lock_editable_inject(
+    session: AsyncSession, exercise_id: int, inject_id: int, current_user: User
+) -> tuple[Exercise, Inject]:
+    exercise = await require_exercise_access(session, exercise_id, current_user)
+    require_operational_mutability(exercise)
+    _, exercise = await lock_configuration_owner(session, exercise)
+    require_operational_mutability(exercise)
+    inject = await get_inject_or_404(session, exercise_id, inject_id)
+    require_inject_configuration_mutable(exercise, inject)
+    return exercise, inject
+
+
+class UpdateScenarioTimeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Explicit null clears the label. An omitted field must never clear it.
+    scenario_time_offset_minutes: ScenarioMinutes | None
+
+
+@router.patch("/{inject_id}/scenario-time", response_model=InjectPublic)
+async def update_scenario_time(
+    exercise_id: int,
+    inject_id: int,
+    body: UpdateScenarioTimeRequest,
+    current_user: FacilitatorDep,
+    session: SessionDep,
+):
+    """Edit the narrative time of a pending runtime inject without rearming release."""
+    _, inject = await _lock_editable_inject(session, exercise_id, inject_id, current_user)
+    if inject.created_during_run is not True or inject.state != InjectState.pending:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only pending injects added during the run can change scenario time",
+        )
+    inject.scenario_time_offset_minutes = body.scenario_time_offset_minutes
+    session.add(inject)
+    record(session, InjectUpdated(exercise_id=exercise_id, inject_id=inject_id))
+    await session.commit()
+    await session.refresh(inject)
+    audit_service.emit(
+        "inject.scenario_time",
+        actor=current_user,
+        target_type="inject",
+        target_id=inject_id,
+        reason=f"exercise={exercise_id} scenario_minutes={body.scenario_time_offset_minutes}",
+    )
+    await dispatch(session)
+    return await inject_payload(session, inject, include_progression=True)
+
+
 class UpdateScheduleRequest(BaseModel):
     # Minutes after exercise start; null clears the schedule (back to manual-only).
     release_offset_minutes: int | None = None
@@ -409,12 +467,7 @@ async def update_schedule(
     """
     if body.release_offset_minutes is not None and body.release_offset_minutes < 0:
         raise HTTPException(status_code=422, detail="release_offset_minutes must be >= 0")
-    exercise = await require_exercise_access(session, exercise_id, current_user)
-    require_operational_mutability(exercise)
-    _, exercise = await lock_configuration_owner(session, exercise)
-    require_operational_mutability(exercise)
-    inject = await get_inject_or_404(session, exercise_id, inject_id)
-    require_inject_configuration_mutable(exercise, inject)
+    exercise, inject = await _lock_editable_inject(session, exercise_id, inject_id, current_user)
     if inject.state != InjectState.pending:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

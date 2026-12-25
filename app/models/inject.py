@@ -34,6 +34,8 @@ class Inject(SQLModel, table=True):
     # auto-releases. None = manual-only ("pull not push" default). Seeded from the
     # scenario node's `release_at_minutes`, but runtime-mutable (set/cancel per inject).
     release_offset_minutes: int | None = Field(default=None)
+    # Signed narrative offset, independent of scheduled or actual release.
+    scenario_time_offset_minutes: int | None = Field(default=None)
     state: InjectState = Field(default=InjectState.pending)
     released_at: datetime | None = None
     released_by: int | None = Field(default=None, foreign_key="user.id", ondelete="SET NULL")

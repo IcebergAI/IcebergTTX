@@ -37,6 +37,7 @@ async def create_inject(
     group_id: str | None = None,
     sequence_order: int = 0,
     release_offset_minutes: int | None = None,
+    scenario_time_offset_minutes: int | None = None,
     attachment: AttachmentMeta | None = None,
     created_during_run: bool = False,
     commit: bool = True,
@@ -54,6 +55,7 @@ async def create_inject(
         group_id=normalized_group_id,
         sequence_order=sequence_order,
         release_offset_minutes=release_offset_minutes,
+        scenario_time_offset_minutes=scenario_time_offset_minutes,
         attachment_filename=attachment.filename if attachment else None,
         attachment_content_type=attachment.content_type if attachment else None,
         attachment_path=attachment.path if attachment else None,
@@ -270,6 +272,7 @@ async def inject_payload(
         resolved_by=inject.resolved_by,
         resolution_reason=inject.resolution_reason,
         release_offset_minutes=inject.release_offset_minutes,
+        scenario_time_offset_minutes=inject.scenario_time_offset_minutes,
         created_during_run=inject.created_during_run if include_progression else None,
         options=await _inject_options(
             session,
@@ -308,6 +311,7 @@ async def seed_injects_from_scenario(
                     group_id=group_id,
                     sequence_order=sequence_order,
                     release_offset_minutes=node.release_at_minutes,
+                    scenario_time_offset_minutes=node.scenario_time_offset_minutes,
                     commit=False,
                 )
         else:
@@ -321,6 +325,7 @@ async def seed_injects_from_scenario(
                 group_id=None,
                 sequence_order=sequence_order,
                 release_offset_minutes=node.release_at_minutes,
+                scenario_time_offset_minutes=node.scenario_time_offset_minutes,
                 commit=False,
             )
 
