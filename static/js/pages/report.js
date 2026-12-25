@@ -91,6 +91,18 @@ document.addEventListener('alpine:init', () => {
       const d = this.report.debrief;
       return !!(d.scenario_debrief_notes || d.debrief_notes);
     },
+    get actionGroups() {
+      const actions = this.report?.actions;
+      if (!actions?.length) return [];
+      return [
+        ['identified', 'Identified'],
+        ['in_progress', 'In progress'],
+        ['closed', 'Closed'],
+        ['validated', 'Validated'],
+      ].map(([status, label]) => ({
+        status, label, items: actions.filter(action => action.status === status),
+      }));
+    },
     get teamsLabel() {
       if (!this.report) return '—';
       const teams = this.report.teams.map(t => `${t.label} (${t.participant_count})`);

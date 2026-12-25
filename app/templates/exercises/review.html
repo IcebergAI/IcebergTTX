@@ -11,7 +11,7 @@
       <p class="lede mt-1">After-action review — a chronological replay of everything that
         happened in this exercise.</p>
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2">
       <span class="pill" :class="stateBadgeClass(exState)" x-text="exState"></span>
       <a :href="reportMdHref" target="_blank" class="btn h-8 px-3 text-[13px]">Markdown</a>
       <a :href="reportHref" class="btn h-8 px-3 text-[13px]">Report ↗</a>
@@ -45,19 +45,25 @@
     <!-- Facilitator's observations (editable) -->
     <div class="surface rounded-lg p-4">
       <div class="flex items-center justify-between mb-2">
-        <div class="smallcaps text-muted">Facilitator debrief notes</div>
-        <span x-show="debriefSaved" x-cloak class="pill mono bg-st-active">Saved</span>
+        <label for="review-notes" class="smallcaps text-muted">Facilitator debrief notes</label>
+        <span x-show="debriefSaved && debriefNotes === savedNotes" x-cloak class="pill mono bg-st-active">Saved</span>
       </div>
-      <textarea x-model="debriefNotes" rows="6"
+      <textarea id="review-notes" x-model="debriefNotes" rows="6"
                 placeholder="What did you observe? Decisions, gaps, follow-up actions…"
                 class="w-full ring-rule rounded-md px-3 py-2 text-[13.5px] bg-surface"></textarea>
-      <div class="mt-2 flex justify-end">
+      <p x-show="debriefNotes !== savedNotes" class="mt-1 text-[12px] text-muted">Save notes before using an excerpt or leaving Review.</p>
+      <div class="mt-2 flex flex-wrap gap-2 justify-end">
+        <button type="button" x-show="actionsReady"
+                @click="startAction('debrief')" :disabled="!canUseNotes || actionDraft"
+                class="btn btn-ghost px-3 text-[13px] disabled:opacity-50">Action from notes</button>
         <button @click="saveDebrief()" :disabled="debriefSaving"
                 class="btn btn-primary h-8 px-3 text-[13px]"
                 x-text="debriefSaving ? 'Saving…' : 'Save notes'"></button>
       </div>
     </div>
   </div>
+
+  {% include "exercises/_actions.html" %}
 
   <!-- Timeline -->
   <div x-show="!loading && events.length" class="mt-6">
@@ -81,6 +87,9 @@
             </div>
             <div class="text-[12px] text-muted mt-1" x-show="eventMeta(ev)" x-text="eventMeta(ev)"></div>
             <div class="text-[13px] mt-1.5 whitespace-pre-wrap" x-show="hasBody(ev)" x-text="eventBody(ev)"></div>
+            <button type="button" x-show="actionsReady && ev.kind === 'inject_released'"
+                    @click="startAction('inject', ev)" :disabled="actionDraft"
+                    class="btn btn-ghost mt-2 px-3 text-[13px] disabled:opacity-50">Action from inject</button>
           </div>
         </li>
       </template>

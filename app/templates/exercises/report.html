@@ -17,7 +17,7 @@
           <h1 class="page-title">After-Action Report</h1>
           <p class="lede mt-1" x-text="exTitle"></p>
         </div>
-        <div class="flex items-center gap-2 no-print">
+        <div class="flex flex-wrap max-w-full items-center gap-2 no-print">
           <a :href="reviewHref" class="btn h-8 px-3 text-[13px]">← Review</a>
           <a :href="markdownHref" target="_blank" class="btn h-8 px-3 text-[13px]">Markdown</a>
           <button @click="printReport()" class="btn btn-primary h-8 px-3 text-[13px]">Print / PDF</button>
@@ -158,6 +158,44 @@
           <div class="smallcaps text-muted mb-1">Facilitator notes</div>
           <p class="text-[13.5px] whitespace-pre-wrap" x-text="report.debrief.debrief_notes"></p>
         </div>
+      </section>
+
+      <section x-show="actionGroups.length" class="mt-8" x-cloak>
+        <h2 class="section-title mb-3">Improvement Actions</h2>
+        <template x-for="group in actionGroups" :key="group.status">
+          <div class="mb-3">
+            <h3 class="smallcaps text-muted mb-2"
+                x-text="group.label + ' (' + group.items.length + ')'"></h3>
+            <template x-for="action in group.items" :key="action.id">
+              <article class="report-section node mb-2 text-[13px] [overflow-wrap:anywhere]">
+                <h4 class="font-semibold" x-text="'#' + action.id + ' · ' + action.title"></h4>
+                <p class="mt-1">
+                  <strong class="print-only" x-text="group.label"></strong>
+                  <span x-text="action.owner_name"></span>
+                  <span x-show="!action.owner_active">(no longer eligible)</span>
+                  · Due <span x-text="action.due_date"></span>
+                  <strong x-show="action.overdue">Overdue</strong>
+                  · <span x-text="action.priority"></span> priority
+                </p>
+                <p class="text-muted" x-text="exId + ' · ' + action.source_label"></p>
+                <p x-show="action.source_excerpt" class="whitespace-pre-wrap" x-text="action.source_excerpt"></p>
+                <p x-show="action.objective">
+                  <strong>Objective</strong> <span class="whitespace-pre-wrap" x-text="action.objective"></span>
+                </p>
+                <p x-show="action.blocker">
+                  <strong>Blocked</strong> <span class="whitespace-pre-wrap" x-text="action.blocker"></span>
+                </p>
+                <p x-show="action.evidence">
+                  <strong>Evidence</strong> <span class="whitespace-pre-wrap" x-text="action.evidence"></span>
+                </p>
+                <p x-show="action.retest_exercise_id">
+                  <strong x-text="'Retest EX-' + action.retest_exercise_id"></strong>
+                  <span class="whitespace-pre-wrap" x-text="action.retest_outcome"></span>
+                </p>
+              </article>
+            </template>
+          </div>
+        </template>
       </section>
 
     </div>

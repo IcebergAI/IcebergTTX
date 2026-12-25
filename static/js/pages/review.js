@@ -9,6 +9,9 @@ document.addEventListener('alpine:init', () => {
     'exercise.resume': 'Exercise resumed',
     'exercise.complete': 'Exercise completed',
   };
+  const ACTION_STATES = {
+    identified: 'Identified', in_progress: 'In progress', closed: 'Closed', validated: 'Validated',
+  };
   const KIND_LABELS = {
     inject_released: 'Inject',
     inject_resolved: 'Resolution',
@@ -29,9 +32,31 @@ document.addEventListener('alpine:init', () => {
     debriefNotes: '',
     debriefSaving: false,
     debriefSaved: false,
+    savedNotes: '',
+    savedTimer: null,
+    destroyed: false,
+    actions: [],
+    owners: [],
+    retests: [],
+    actionsReady: false,
+    actionFilter: 'all',
+    actionDraft: null,
+    actionSaving: false,
+    actionError: '',
+    actionNotice: '',
+    historyId: null,
+    historyRows: [],
+    historyNotice: '',
+    historyRequest: 0,
 
     async init() {
       await this.load();
+      if (!this.destroyed && this.exercise?.started_at) await this.loadActions();
+    },
+
+    destroy() {
+      this.destroyed = true;
+      clearTimeout(this.savedTimer);
     },
 
     async load() {
@@ -53,7 +78,8 @@ document.addEventListener('alpine:init', () => {
       if (dr && dr.ok) {
         const d = await dr.json();
         this.scenarioDebrief = d.scenario_debrief_notes || '';
-        this.debriefNotes = d.debrief_notes || '';
+        this.savedNotes = d.debrief_notes || '';
+        this.debriefNotes = this.savedNotes;
       }
       this.loading = false;
     },
@@ -61,19 +87,155 @@ document.addEventListener('alpine:init', () => {
     get hasScenarioDebrief() { return !!this.scenarioDebrief; },
 
     async saveDebrief() {
+      if (this.debriefSaving) return;
+      const notes = this.debriefNotes;
       this.debriefSaving = true;
       this.debriefSaved = false;
       const r = await apiFetch(`/exercises/${exerciseId}`, {
         method: 'PUT',
-        body: JSON.stringify({ debrief_notes: this.debriefNotes }),
+        body: JSON.stringify({ debrief_notes: notes }),
       });
+      if (this.destroyed) return;
       this.debriefSaving = false;
       if (r && r.ok) {
+        this.savedNotes = notes;
         this.debriefSaved = true;
-        setTimeout(() => { this.debriefSaved = false; }, 2500);
+        clearTimeout(this.savedTimer);
+        this.savedTimer = setTimeout(() => { this.debriefSaved = false; }, 2500);
       } else {
         this.error = 'Could not save debrief notes.';
       }
+    },
+
+    // Action reads never reload the timeline or replace unsaved facilitator notes.
+    get actionsPath() { return `/exercises/${exerciseId}/actions`; },
+    get hasStarted() { return !!this.exercise?.started_at; },
+    get canUseNotes() {
+      return this.savedNotes.trim() && this.savedNotes === this.debriefNotes && !this.debriefSaving;
+    },
+    get canValidate() {
+      const saved = this.actions.find(row => row.id === this.actionDraft?.id);
+      return (saved?.status === 'closed' && !this.restrictedRetest) || saved?.status === 'validated';
+    },
+    get restrictedRetest() {
+      const id = this.actionDraft?.retest_exercise_id;
+      return !!id && !this.retests.some(run => run.id === id);
+    },
+    get actionRetests() {
+      if (!this.restrictedRetest) return this.retests;
+      return [{id: this.actionDraft.retest_exercise_id, title: 'Saved reference only'}, ...this.retests];
+    },
+    get visibleActions() {
+      if (this.actionFilter === 'overdue') return this.actions.filter(a => a.overdue);
+      if (this.actionFilter === 'blocked') return this.actions.filter(a => a.blocker);
+      return this.actions;
+    },
+    actionStatus(status) { return ACTION_STATES[status]; },
+    async loadActions() {
+      const data = await readJson(await apiFetch(this.actionsPath));
+      if (this.destroyed) return;
+      this.actionsReady = !!data;
+      if (!data) {
+        this.actionNotice = 'Could not load improvement actions.';
+        return;
+      }
+      this.actions = data.actions;
+      this.owners = data.owners;
+      this.retests = data.retests;
+      this.actionNotice = '';
+    },
+    startAction(source, inject = null) {
+      if (this.actionDraft || !this.actionsReady) return;
+      if (source === 'debrief' && !this.canUseNotes) return;
+      const fromNotes = source === 'debrief';
+      this.openAction({
+        source, source_inject_id: inject?.inject_id ?? null,
+        source_label: inject ? inject.title : (fromNotes ? 'Facilitator notes' : 'After-action report'),
+        source_excerpt: fromNotes ? Array.from(this.savedNotes.trim()).slice(0, 500).join('') : '',
+        title: '', owner_id: '', due_date: '', priority: 'normal', objective: '', evidence: '',
+      });
+    },
+    openAction(action) {
+      if (this.actionDraft || !this.actionsReady) return;
+      this.actionError = '';
+      this.actionNotice = '';
+      this.actionDraft = {
+        ...action, owner_id: action.owner_active === false ? '' : action.owner_id,
+        retest_exercise_id: action.retest_exercise_id ?? '',
+      };
+      this.$nextTick(() => (this.$refs.actionExcerpt || this.$refs.actionTitle)?.focus());
+    },
+    closeAction() {
+      this.actionDraft = null;
+      this.actionError = '';
+      this.$nextTick(() => this.$refs.actionsHeading?.focus());
+    },
+    async saveAction() {
+      if (!this.actionDraft || this.actionSaving) return;
+      const d = this.actionDraft;
+      const body = {
+        title: d.title.trim(), owner_id: Number(d.owner_id), due_date: d.due_date,
+        priority: d.priority, objective: d.objective?.trim() || null, evidence: d.evidence?.trim() || null,
+      };
+      if (d.id) {
+        Object.assign(body, {
+          revision: d.revision, status: d.status, blocker: d.blocker?.trim() || null,
+          retest_exercise_id: Number(d.retest_exercise_id) || null,
+          retest_outcome: d.retest_outcome?.trim() || null,
+        });
+      } else {
+        body.source = d.source;
+        body.source_inject_id = d.source_inject_id;
+        body.source_excerpt = d.source_excerpt.trim() || null;
+      }
+      this.actionSaving = true;
+      this.actionError = '';
+      try {
+        const r = await apiFetch(d.id ? this.actionsPath + '/' + d.id : this.actionsPath, {
+          method: d.id ? 'PUT' : 'POST', body: JSON.stringify(body),
+        });
+        if (this.destroyed) return;
+        if (r?.status === 409) {
+          this.historyId = null;
+          this.actionFilter = 'all';
+          await this.loadActions();
+          this.actionError = this.actionsReady
+            ? 'Action changed. Your draft is intact. Compare the latest entry below, then cancel and edit again.'
+            : 'Action changed. Could not refresh the register. Your draft is intact.';
+          return;
+        }
+        if (r?.status === 422) {
+          this.actionError = d.id
+            ? 'Check the owner, evidence and status. Enter both a retest exercise and outcome, or neither.'
+            : 'Check the title, owner, due date and any excerpt from saved notes.';
+          return;
+        }
+        const saved = await readJson(r);
+        if (this.destroyed) return;
+        if (!saved) {
+          this.actionError = 'Could not confirm the save. Your draft is intact.';
+          return;
+        }
+        this.actions = [saved, ...this.actions.filter(a => a.id !== saved.id)];
+        this.actionFilter = 'all';
+        this.historyId = null;
+        this.actionNotice = d.id ? 'Action saved.' : 'Action created.';
+        this.closeAction();
+      } finally {
+        this.actionSaving = false;
+        if (this.actionError) this.$nextTick(() => this.$refs.actionError?.focus());
+      }
+    },
+    async toggleHistory(id) {
+      const request = ++this.historyRequest;
+      this.historyId = this.historyId === id ? null : id;
+      this.historyRows = [];
+      if (!this.historyId) return;
+      this.historyNotice = 'Loading history…';
+      const rows = await readJson(await apiFetch(`${this.actionsPath}/${id}/history`));
+      if (this.destroyed || request !== this.historyRequest || this.historyId !== id) return;
+      this.historyNotice = rows ? '' : 'Could not load history.';
+      this.historyRows = rows || [];
     },
 
     // Shell getters (CSP: no `?.` in directives).

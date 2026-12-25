@@ -1232,3 +1232,149 @@ def test_non_member_participate_page_shows_error_not_blank_shell(page: Page):
     expect(page.locator("body")).to_contain_text("Exercise unavailable")
     expect(page.locator("body")).to_contain_text("not a member of this exercise")
     expect(page.get_by_role("link", name="Back to dashboard")).to_be_visible()
+
+
+def test_debrief_action_through_retest_and_report(page: Page):
+    """A saved observation becomes owned work, then a separately validated retest."""
+    login_facilitator(page)
+    scenario = _make_scenario(page)
+    source = _make_exercise(page, scenario, "Escalation review")
+    _enrol_participant(page, source)
+    retest = _make_exercise(page, scenario, "Escalation retest")
+    for run in (source, retest):
+        for step in ("start", "complete"):
+            assert api_post(page, f"/exercises/{run}/{step}").ok
+
+    def button(name: str):
+        return page.get_by_role("button", name=name, exact=True)
+
+    def save():
+        button("Save action").click()
+        expect(button("Save action")).to_be_hidden()
+
+    observation = "The escalation list was missing a backup contact."
+    title = "Publish backup contacts"
+    evidence = "Runbook revision 7 lists both contacts."
+    outcome = "The backup acknowledged the escalation within two minutes."
+    page.set_viewport_size({"width": 320, "height": 720})
+    page.goto(f"{BASE}/exercises/{source}/review")
+    page.get_by_placeholder("What did you observe?").fill(observation)
+    button("Save notes").click()
+    button("Action from notes").click()
+    expect(page.get_by_label("Notes excerpt")).to_have_value(observation)
+    expect(page.get_by_label("Notes excerpt")).to_be_focused()
+    register = page.get_by_role("region", name="Improvement actions")
+    assert register.evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.get_by_label("Action title").fill(title)
+    page.get_by_label("Owner").select_option(label="Test Participant")
+    page.get_by_label("Due date").fill("2000-01-01")
+    page.get_by_label("Priority").select_option("high")
+    button("Create action").click()
+    expect(page.get_by_text("Action created.", exact=True)).to_be_visible()
+
+    button("Overdue").click()
+    expect(button("Edit action")).to_be_visible()
+    button("Blocked").click()
+    expect(button("Edit action")).to_be_hidden()
+    button("All").click()
+    button("Edit action").click()
+    expect(page.locator("#action-owner option:checked")).to_have_text("Test Participant")
+    page.get_by_label("Status", exact=True).select_option("in_progress")
+    page.get_by_label("Blocker").fill("Waiting for review")
+    save()
+    button("Blocked").click()
+    card = page.locator("article").filter(has_text=title)
+    expect(card).to_contain_text("Waiting for review")
+    button("Edit action").click()
+    page.get_by_label("Blocker").fill("")
+    page.get_by_label("Evidence").fill(evidence)
+    page.get_by_label("Status", exact=True).select_option("closed")
+    save()
+    for view in ("Blocked", "Overdue"):
+        button(view).click()
+        expect(button("Edit action")).to_be_hidden()
+    button("All").click()
+    button("Edit action").click()
+    expect(page.get_by_label("Status", exact=True)).to_have_value("closed")
+    page.get_by_label("Status", exact=True).select_option("validated")
+    page.get_by_label("Retest exercise").select_option(str(retest))
+    page.get_by_label("Retest outcome").fill(outcome)
+    save()
+
+    button("Edit action").click()
+    expect(page.get_by_label("Retest exercise")).to_have_value(str(retest))
+    page.get_by_role("form", name="Improvement action").get_by_role("button", name="Cancel").click()
+
+    page.get_by_role("link", name="Report ↗", exact=True).click()
+    expect(page.get_by_role("heading", name="Validated (1)")).to_be_visible()
+    card = page.locator(".report-page article").filter(has_text=title)
+    expect(card).to_be_visible()
+    for detail in ("Test Participant", observation, evidence, f"Retest EX-{retest}", outcome):
+        expect(card).to_contain_text(detail)
+
+    assert page.locator(".report-page").evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.emulate_media(media="print")
+    expect(card).to_contain_text("Validated", use_inner_text=True)
+    (action,) = api_get(page, f"/exercises/{source}/export").json()["actions"]
+    assert [entry["snapshot"]["status"] for entry in action["history"]] == [
+        "identified",
+        "in_progress",
+        "closed",
+        "validated",
+    ]
+
+
+def test_concurrent_action_updates_preserve_stale_review_drafts(page: Page):
+    login_facilitator(page)
+    run = _make_exercise(page, _make_scenario(page), "Concurrent review")
+    assert api_post(page, f"/exercises/{run}/start").ok
+    register = f"/exercises/{run}/actions"
+    owner = api_get(page, register).json()["owners"][0]
+    fields = {"owner_id": owner["id"], "due_date": "2030-05-01"}
+    created = api_post(page, register, {**fields, "source": "report", "title": "Original"})
+    assert created.status == 201, created.text()
+    action = created.json()
+    path = f"{register}/{action['id']}"
+
+    page.goto(f"{BASE}/exercises/{run}/review")
+    page.get_by_role("button", name="Edit action").click()
+    title = page.get_by_label("Action title")
+    notes = page.get_by_label("Facilitator debrief notes")
+    expect(title).to_be_focused()
+    title.fill("Local action draft")
+    notes.fill("Unsaved facilitator observation")
+
+    results = page.evaluate(
+        """({url, body}) => Promise.all(['First edit', 'Second edit'].map(async title => {
+            const response = await fetch(url, {
+                method: 'PUT', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({...body, title}),
+            });
+            return {title, status: response.status};
+        }))""",
+        {
+            "url": _api_url(path),
+            "body": {
+                **fields,
+                "revision": action["revision"],
+                "status": "in_progress",
+            },
+        },
+    )
+    assert sorted(row["status"] for row in results) == [200, 409]
+    winner = next(row["title"] for row in results if row["status"] == 200)
+
+    with page.expect_response(_api_url(path)) as stale:
+        page.get_by_role("button", name="Save action").click()
+    assert stale.value.status == 409
+    alert = page.get_by_text("Action changed. Your draft is intact.")
+    expect(alert).to_be_visible()
+    expect(alert).to_be_focused()
+    expect(page.get_by_role("heading", name=winner, exact=True)).to_be_visible()
+    expect(title).to_have_value("Local action draft")
+    expect(notes).to_have_value("Unsaved facilitator observation")
+    history = api_get(page, f"{path}/history").json()
+    assert [(row["revision"], row["snapshot"]["title"]) for row in history] == [
+        (1, "Original"),
+        (2, winner),
+    ]

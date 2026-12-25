@@ -171,15 +171,51 @@ your own observations.
 
 ![The after-action review timeline and debrief notes](assets/review-timeline.png){ .shot }
 
+### Follow up a finding
+
+On **Review**, save your notes and choose **Action from notes**. Keep a short excerpt
+of the observation. You can also select **Action from inject** beside a released inject
+in the timeline, or **New action** for a finding from the report. An action keeps its
+original source even if the notes change later.
+
+1. Describe the change, choose an active owner from the exercise and set a due date.
+   An admin can take responsibility personally, even when everyone on the completed
+   roster has left. This keeps the roster intact. Choose a priority and, optionally, name
+   the objective you want to test again.
+2. Use **Overdue** to find open actions past their due date in UTC. Enter a blocker
+   to include an action in **Blocked**. Reassign work if its owner becomes inactive.
+3. Record the evidence, clear any blocker and save the action as **Closed**.
+4. Run the test again. Edit the closed action and select a completed exercise you
+   facilitate that started after the original one. Record what happened. Choose
+   **Validated** only if the result justifies it. If the change fell short, move the
+   action back to **In progress**.
+
+For example, an escalation call reached a former employee. Assign the call-tree update
+and record the signed-off roster as closure evidence. In a later exercise, record who
+answered the test call and how long it took. The facilitator judges that outcome.
+
+The original exercise keeps the retest number and your written outcome in its history
+and exports. Only include details its facilitators may read. Linking grants no access
+to the other exercise. You need access to both runs to record or validate that result.
+
+The register stays private to facilitators with exercise access. Assigning someone
+records responsibility without sharing the debrief or sending a notification. Agree
+the handover with the owner separately. History records each saved revision, who
+made it and when. A conflicting edit leaves your draft open for comparison.
+
 ### Generated report
 
-The **Report** page (`/exercises/{id}/report`) assembles a shareable after-action report:
+Check the intended audience before sharing a printed or Markdown report. It may
+include private observations, action owners, evidence and retest outcomes.
+
+The **Report** page (`/exercises/{id}/report`) groups the exercise record into sections.
 
 - **Overview** — scenario, state, start/end, duration, teams, participant count
 - **Executive summary** — optional, AI-drafted (needs an AI provider and AI assistance
   enabled on the exercise) and facilitator-editable
 - **Decision summary** — released injects in order, with responses and assessments
 - **Communications log** and the **debrief** (scenario prompts + your notes)
+- **Improvement actions**, grouped by status when present
 
 Use **Print / PDF** to hand it out, or download the Markdown via **`/report.md`**.
 
@@ -187,9 +223,9 @@ Use **Print / PDF** to hand it out, or download the Markdown via **`/report.md`*
 
 ### Export the raw record
 
-For analysis or archival, export the full transcript as **JSON** (`/export` — injects,
-responses, comments, members) or the responses table as **CSV** (`/export.csv`). All
-after-action outputs are owner-only and audit-logged.
+The **JSON** download (`/export`) includes injects, responses, comments, members and
+the full action history. The **CSV** download (`/export.csv`) contains responses only.
+These downloads require exercise-owner access and generate audit events.
 
 ---
 
