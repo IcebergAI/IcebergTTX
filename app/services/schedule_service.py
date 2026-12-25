@@ -15,7 +15,7 @@ runs slow (#218):
 
 * **the clock** — ``schedule_exercise_injects`` enqueues *every* scheduled inject on start
   and resume, whether or not a cursor has reached it yet.
-* **the gate opened** — ``arm_cursor_reached_injects`` enqueues a fresh job the moment a
+* **the gate opened** — ``arm_cursor_reached_injects`` ensures a waiting job when a
   response advances a cursor onto an inject's node, in that response's own transaction. A
   job that ran too early simply found the gate shut and stopped; this is what brings it
   back, at delay 0 if the offset has already elapsed, so an overdue inject releases at
@@ -365,17 +365,53 @@ async def arm_cursor_reached_injects(session: AsyncSession, exercise: Exercise) 
     # No group filter: a branch may hand off between teams, so release_is_allowed honours
     # *any* cursor sitting on the node. Filtering here would under-arm that handoff. One
     # node can also seed a physical inject per target team — both need arming.
+    # Serialize competing responses for the same pending injects in a stable order.
     injects = (
         await session.exec(
-            select(Inject).where(
+            select(Inject)
+            .where(
                 Inject.exercise_id == exercise.id,
                 Inject.state == InjectState.pending,
                 col(Inject.release_offset_minutes).is_not(None),
                 col(Inject.scenario_node_id).in_(node_ids),
             )
+            .order_by(col(Inject.id))
+            .with_for_update()
         )
     ).all()
+    if not injects:
+        return
+
+    # Hold matching todo rows until the response commits. Otherwise a worker could
+    # claim the job, see the old cursor and stand down before this transaction commits.
+    # A job already doing may have seen that old cursor, so it must never count (#218).
+    connection = await session.connection()
+    waiting = await connection.execute(
+        text(
+            "SELECT args->>'inject_id', scheduled_at FROM procrastinate_jobs "
+            "WHERE task_name = :task AND status = 'todo' "
+            "AND args->>'exercise_id' = :exercise "
+            "AND args->>'inject_id' = ANY(CAST(:ids AS text[])) FOR SHARE"
+        ),
+        {
+            "task": task_queue.TASK_RELEASE_INJECT,
+            "exercise": str(exercise.id),
+            "ids": [str(inject.id) for inject in injects],
+        },
+    )
+    # An earlier job will re-defer if a pause moved the deadline. A later job
+    # must not block an earlier schedule edit or an overdue release.
+    now = task_queue.now()
+    deadlines = {
+        str(inject.id): now + timedelta(
+            seconds=max(0.0, seconds_until_due(exercise, inject)) + task_queue.DUE_EPSILON_SECONDS
+        )
+        for inject in injects
+    }
+    covered = {key for key, due in waiting if due is None or due <= deadlines[key]}
     for inject in injects:
+        if str(inject.id) in covered:
+            continue
         await defer_inject_release(session, exercise, inject)
 
 

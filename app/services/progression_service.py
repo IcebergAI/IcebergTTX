@@ -3,8 +3,9 @@
 from collections.abc import Iterable
 from datetime import UTC, datetime
 
+from fastapi import HTTPException, status
 from sqlalchemy.dialects.postgresql import insert
-from sqlmodel import select
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.exercise import Exercise, ExerciseMember, ExerciseProgress
@@ -116,6 +117,43 @@ async def lock_exercise_for_audience_snapshot(
     ).one()
 
 
+async def _is_return_handoff(
+    session: AsyncSession, cursor: ExerciseProgress, inject: Inject
+) -> bool:
+    """Return to this team only after a delegated step and an explicit handoff."""
+    if cursor.current_node_id is None:
+        return False
+    # A late answer to an earlier brief must not overwrite a newer choice.
+    if inject.released_at is not None and inject.released_at < cursor.advanced_at:
+        return False
+    # One physical row per target team, or one shared row. A peer may
+    # resolve its own copy, but cannot skip a step we still need to answer.
+    steps = (
+        await session.exec(
+            select(Inject.group_id, Inject.state).where(
+                Inject.exercise_id == cursor.exercise_id,
+                Inject.scenario_node_id == cursor.current_node_id,
+            )
+        )
+    ).all()
+    if any(group is None or group == cursor.group_id for group, _ in steps):
+        return False
+    if not any(state == InjectState.resolved for _, state in steps):
+        return False
+    # Intervening teams may have answered several steps. The team handing
+    # back the work need not be the one that first took it on.
+    handoff = (
+        await session.exec(
+            select(ExerciseProgress.id).where(
+                ExerciseProgress.exercise_id == cursor.exercise_id,
+                ExerciseProgress.current_node_id == inject.scenario_node_id,
+                col(ExerciseProgress.current_inject_id).is_not(None),
+            ).limit(1)
+        )
+    ).first()
+    return handoff is not None
+
+
 async def resolve_response_progression(
     session: AsyncSession,
     *,
@@ -124,7 +162,7 @@ async def resolve_response_progression(
     actor_id: int,
     next_node_id: str | None,
 ) -> bool:
-    """Resolve one group path and atomically advance its cursor.
+    """Resolve one group response and advance its cursor if this is the current step.
 
     Returns ``True`` only when this call performed the transition; replayed
     deliveries — and responses from contexts outside the release audience —
@@ -134,10 +172,20 @@ async def resolve_response_progression(
     # observe only their own uncommitted progress and neither would close the scalar.
     locked_inject = (
         await session.exec(
-            select(Inject).where(Inject.id == inject.id).with_for_update()
+            # Response inserts already hold KEY SHARE locks on this row.
+            # FOR NO KEY UPDATE serialises writers without deadlocking those checks.
+            select(Inject)
+            .where(Inject.id == inject.id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
         )
     ).one()
     inject = locked_inject
+    if inject.state != InjectState.released:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Responses can only be submitted to released injects",
+        )
     context = group_id or inject.group_id
     await seed_inject_resolution_contexts(session, inject)
     progress = (
@@ -197,10 +245,20 @@ async def resolve_response_progression(
             .where(ExerciseProgress.exercise_id == inject.exercise_id)
             .where(ExerciseProgress.group_id == context)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).one_or_none()
     if cursor is None:
         cursor = ExerciseProgress(exercise_id=inject.exercise_id, group_id=context)
+    elif (
+        cursor.current_inject_id is not None
+        and cursor.current_node_id != inject.scenario_node_id
+        and not await _is_return_handoff(session, cursor, inject)
+    ):
+        # Independent roots can open a path. Once this team has chosen one, a
+        # parallel or late response still resolves its own inject above, but
+        # must not replace the chosen next step (or reopen a finished path).
+        return True
     cursor.current_inject_id = inject.id
     cursor.current_node_id = next_node_id
     cursor.advanced_at = now

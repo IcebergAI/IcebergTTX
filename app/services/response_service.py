@@ -6,6 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.models.exercise import Exercise, ExerciseState
 from app.models.inject import Inject, InjectState
 from app.models.response import Response
 from app.schemas.api import ExerciseProgressionPublic, ResponsePublic
@@ -82,6 +83,16 @@ async def submit_response(
     is the list of valid next scenario nodes given the selected option (empty for
     free-text only responses or leaf nodes).
     """
+    # A pause or completion can win after the router's check (#368). FOR SHARE
+    # permits concurrent answers but keeps the exercise active through this commit.
+    exercise = await session.get(
+        Exercise, exercise_id, with_for_update={"read": True}, populate_existing=True
+    )
+    if exercise is None or exercise.state != ExerciseState.active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Responses can only be submitted while the exercise is active",
+        )
     response = Response(
         inject_id=inject_id,
         exercise_id=exercise_id,
@@ -122,13 +133,13 @@ async def submit_response(
         # reached (#218). Enqueued here, in the response's own transaction: the release
         # job exists if and only if the cursor advance it depends on committed, which is
         # the race the previous post-commit version had to coordinate around by hand.
-        from app.models.exercise import Exercise
         from app.services.schedule_service import arm_cursor_reached_injects
 
-        exercise = await session.get(Exercise, exercise_id)
-        if exercise is not None:
-            await arm_cursor_reached_injects(session, exercise)
+        await arm_cursor_reached_injects(session, exercise)
         await session.commit()
+    except HTTPException:
+        await session.rollback()
+        raise
     except IntegrityError as exc:
         await session.rollback()
         raise HTTPException(

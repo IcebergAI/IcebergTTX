@@ -164,9 +164,16 @@ async def release_scheduled_inject(*, exercise_id: int, inject_id: int) -> None:
     from app.services.progression_service import release_is_allowed
 
     async with AsyncSession(engine_for_session(), expire_on_commit=False) as session:
-        inject = await session.get(Inject, inject_id)
-        exercise = await session.get(Exercise, exercise_id)
-        if inject is None or exercise is None:
+        # Manual and scheduled releases serialize on this exercise row. Read the
+        # inject *after* taking that same lock so a losing worker sees the winner's
+        # release and exits before the CAS, without masking unrelated release errors.
+        exercise = await session.get(
+            Exercise, exercise_id, with_for_update=True, populate_existing=True
+        )
+        if exercise is None:
+            return
+        inject = await session.get(Inject, inject_id, populate_existing=True)
+        if inject is None or inject.exercise_id != exercise_id:
             return
         if (
             inject.state != InjectState.pending

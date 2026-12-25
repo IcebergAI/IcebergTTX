@@ -1,3 +1,4 @@
+import pytest
 from httpx import AsyncClient
 from httpx_ws import aconnect_ws
 from sqlmodel import select
@@ -714,6 +715,81 @@ async def test_unlinked_inject_is_releasable_only_before_the_first_response(
     )
     assert r.status_code == 409
     assert r.json()["detail"] == "Inject is not the current branch for its group"
+
+
+@pytest.mark.parametrize("middle", ["direct", "second_review", "comms"])
+@pytest.mark.parametrize("also_assigned_to_ops", [False, True])
+async def test_return_handoff_advances_only_after_delegating_the_step(
+    session: AsyncSession, facilitator: User, participant: User,
+    also_assigned_to_ops: bool, middle: str,
+):
+    """Ops → Legal → [Comms →] Ops continues unless Ops still has its own review."""
+    from app.models.exercise import ExerciseState
+    from app.models.inject import Inject
+    from app.models.user import UserRole
+    from app.services.exercise_service import create_exercise, enrol_member, transition_state
+    from app.services.inject_service import release_inject
+    from app.services.response_service import submit_response
+    from app.services.scenario_service import create_scenario
+
+    legal = User(
+        email="reviewer@example.com", display_name="Legal", hashed_password="unused",
+        role=UserRole.participant, team="legal",
+    )
+    members = [participant, legal]
+    review_teams = ["legal", "it_ops"] if also_assigned_to_ops else ["legal"]
+    steps = [("start", participant, ["it_ops"]), ("review", legal, review_teams)]
+    if middle == "second_review":
+        steps.append(("amendments", legal, ["legal"]))
+    if middle == "comms":
+        comms = User(
+            email="comms@example.com", display_name="Comms", hashed_password="unused",
+            role=UserRole.participant, team="comms",
+        )
+        members.append(comms)
+        steps.append(("brief", comms, ["comms"]))
+    session.add_all(members[1:])
+    await session.flush()
+    steps.append(("returned", participant, ["it_ops"]))
+    definition = ScenarioDefinition(
+        title="Review handoff",
+        participant_teams=[{"id": member.team, "label": member.display_name} for member in members],
+        start_inject_id="start",
+        injects=[
+            InjectNode(
+                id=node, title=node, content=node, target_teams=teams,
+                next_inject_id=steps[i + 1][0] if i + 1 < len(steps) else "finish",
+            )
+            for i, (node, _, teams) in enumerate(steps)
+        ] + [InjectNode(id="finish", title="Finish", content="Done", target_teams=["it_ops"])],
+    )
+    scenario = await create_scenario(session, definition=definition, created_by=facilitator.id)
+    exercise = await create_exercise(
+        session, title="Review", scenario_id=scenario.id, created_by=facilitator.id
+    )
+    for member in members:
+        await enrol_member(session, exercise=exercise, user_id=member.id, group_id=member.team)
+    await transition_state(session, exercise, ExerciseState.active)
+    rows = (await session.exec(select(Inject).where(Inject.exercise_id == exercise.id))).all()
+    by_node = {(row.scenario_node_id, row.group_id): row for row in rows}
+    for node, member, _ in steps:
+        inject = by_node[node, member.team]
+        await release_inject(session, inject, facilitator.id)
+        await submit_response(
+            session, exercise_id=exercise.id, inject_id=inject.id, user_id=member.id,
+            group_id=member.team, content="Reviewed.",
+        )
+
+    cursor = (
+        await session.exec(
+            select(ExerciseProgress).where(
+                ExerciseProgress.exercise_id == exercise.id, ExerciseProgress.group_id == "it_ops"
+            )
+        )
+    ).one()
+    expected = "review" if also_assigned_to_ops else "finish"
+    assert cursor.current_node_id == expected
+    await release_inject(session, by_node[expected, "it_ops"], facilitator.id)
 
 
 async def test_adhoc_inject_response_does_not_move_the_cursor(

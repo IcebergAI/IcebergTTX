@@ -1,11 +1,12 @@
 """PostgreSQL concurrency and rollback coverage for #125."""
 
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import text
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -17,14 +18,16 @@ from app.models.scenario import Scenario
 from app.models.suggested_inject import SuggestedInject, SuggestedInjectStatus
 from app.models.user import User, UserRole
 from app.routers.suggested_injects import approve as approve_suggested_inject
-from app.schemas.scenario_json import InjectNode, ScenarioDefinition
+from app.schemas.scenario_json import InjectNode, ParticipantTeam, ScenarioDefinition
 from app.services.exercise_service import create_exercise, enrol_member, transition_state
 from app.services.inject_service import release_inject
 from app.services.response_service import submit_response
 from app.services.scenario_service import create_scenario
 
 
-async def _persisted_active_exercise() -> tuple[int, int, int, int, int]:
+async def _persisted_active_exercise(
+    *, reviewer: User | None = None
+) -> tuple[int, int, int, int, int]:
     """Create data committed outside the per-test rollback transaction."""
     unique = uuid4().hex
     async with AsyncSession(engine, expire_on_commit=False) as setup:
@@ -39,12 +42,23 @@ async def _persisted_active_exercise() -> tuple[int, int, int, int, int]:
             role=UserRole.participant,
         )
         setup.add_all([facilitator, participant])
+        start = InjectNode(id="start", title="Start", content="Respond")
+        nodes = [start]
+        teams = []
+        if reviewer is not None:
+            setup.add(reviewer)
+            teams.append(ParticipantTeam(id="review", label="Review"))
+            start.next_inject_id = "followup"
+            nodes.append(InjectNode(
+                id="followup", title="Follow up", content="Check", release_at_minutes=0,
+            ))
         await setup.commit()
         scenario = await create_scenario(
             setup,
             definition=ScenarioDefinition(
                 title=f"Transaction scenario {unique}",
-                injects=[InjectNode(id="start", title="Start", content="Respond")],
+                participant_teams=teams,
+                injects=nodes,
                 start_inject_id="start",
             ),
             created_by=facilitator.id,
@@ -56,11 +70,15 @@ async def _persisted_active_exercise() -> tuple[int, int, int, int, int]:
             created_by=facilitator.id,
         )
         await enrol_member(setup, exercise=exercise, user_id=participant.id)
+        if reviewer is not None:
+            await enrol_member(setup, exercise=exercise, user_id=reviewer.id, group_id="review")
         exercise = await transition_state(
             setup, exercise, ExerciseState.active, actor_id=facilitator.id
         )
         inject = (
-            await setup.exec(select(Inject).where(Inject.exercise_id == exercise.id))
+            await setup.exec(select(Inject).where(
+                Inject.exercise_id == exercise.id, Inject.scenario_node_id == "start"
+            ))
         ).one()
         return facilitator.id, participant.id, scenario.id, exercise.id, inject.id
 
@@ -70,6 +88,7 @@ async def _cleanup(
     scenario_id: int,
     facilitator_id: int,
     participant_id: int,
+    *other_users: int,
 ) -> None:
     async with AsyncSession(engine, expire_on_commit=False) as cleanup:
         exercise = await cleanup.get(Exercise, exercise_id)
@@ -81,7 +100,7 @@ async def _cleanup(
             await cleanup.delete(scenario)
             await cleanup.commit()
 
-        for user_id in (facilitator_id, participant_id):
+        for user_id in (facilitator_id, participant_id, *other_users):
             user = await cleanup.get(User, user_id)
             if user is not None:
                 await cleanup.delete(user)
@@ -219,6 +238,92 @@ async def test_concurrent_response_submissions_keep_one_response():
             assert len(responses) == 1
     finally:
         await _cleanup(exercise_id, scenario_id, facilitator_id, participant_id)
+
+
+@pytest.mark.parametrize("state", [ExerciseState.paused, ExerciseState.completed])
+async def test_stale_response_cannot_change_an_inactive_exercise(state):
+    """A pause or completion can commit after the route's initial read (#368)."""
+    facilitator, participant, scenario, exercise_id, inject_id = await _persisted_active_exercise()
+    try:
+        async with (
+            AsyncSession(engine, expire_on_commit=False) as owner,
+            AsyncSession(engine, expire_on_commit=False) as stale,
+        ):
+            await release_inject(owner, await owner.get(Inject, inject_id), facilitator)
+            original = await stale.get(Exercise, exercise_id)
+            assert original.state == ExerciseState.active
+            await transition_state(owner, await owner.get(Exercise, exercise_id), state)
+            with pytest.raises(HTTPException) as conflict:
+                await submit_response(
+                    stale, exercise_id=exercise_id, inject_id=inject_id,
+                    user_id=participant, content="Late arrival",
+                )
+            assert conflict.value.status_code == 409
+        async with AsyncSession(engine) as check:
+            responses = await check.exec(select(Response).where(Response.inject_id == inject_id))
+            assert responses.first() is None
+            assert (await check.get(Inject, inject_id)).state == InjectState.released
+    finally:
+        await _cleanup(exercise_id, scenario, facilitator, participant)
+
+
+async def test_two_teams_submit_together_and_release_once(monkeypatch):
+    """Both responses can hold FK locks before the first resolution starts (#360)."""
+    from app.services import audit_service, response_service, task_queue
+
+    reviewer = User(
+        email=f"review-{uuid4().hex}@example.test", display_name="Reviewer",
+        role=UserRole.participant,
+    )
+    facilitator_id, participant_id, scenario_id, exercise_id, inject_id = (
+        await _persisted_active_exercise(reviewer=reviewer)
+    )
+    barrier = asyncio.Barrier(2)
+    compute = response_service.compute_next_inject_ids
+
+    async def after_flush(*args, **kwargs):
+        await asyncio.wait_for(barrier.wait(), 10)
+        return await compute(*args, **kwargs)
+
+    async def submit(user_id, group):
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            await submit_response(
+                session, exercise_id=exercise_id, inject_id=inject_id,
+                user_id=user_id, group_id=group, content="Reviewed",
+            )
+
+    job_filter = "task_name = :task AND args->>'exercise_id' = :exercise"
+    params = {"task": task_queue.TASK_RELEASE_INJECT, "exercise": str(exercise_id)}
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            await release_inject(session, await session.get(Inject, inject_id), facilitator_id)
+        monkeypatch.setattr(response_service, "compute_next_inject_ids", after_flush)
+        results = await asyncio.gather(
+            submit(participant_id, None), submit(reviewer.id, "review"), return_exceptions=True
+        )
+        assert results == [None, None]
+        async with AsyncSession(engine) as check:
+            assert (await check.get(Inject, inject_id)).state == InjectState.resolved
+            jobs = await (await check.connection()).execute(
+                text(f"SELECT args->>'inject_id' FROM procrastinate_jobs WHERE {job_filter}"),
+                params,
+            )
+            followup_id = int(jobs.scalar_one())
+
+        audit = Mock()
+        monkeypatch.setattr(audit_service, "emit", audit)
+        await asyncio.gather(*(
+            task_queue.release_scheduled_inject(exercise_id=exercise_id, inject_id=followup_id)
+            for _ in range(2)
+        ))
+        audit.assert_called_once()
+        assert audit.call_args.args[0] == "inject.release"
+        async with AsyncSession(engine) as check:
+            assert (await check.get(Inject, followup_id)).state == InjectState.released
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(text(f"DELETE FROM procrastinate_jobs WHERE {job_filter}"), params)
+        await _cleanup(exercise_id, scenario_id, facilitator_id, participant_id, reviewer.id)
 
 
 async def test_exercise_seeding_failure_rolls_back_parent_and_children(monkeypatch):

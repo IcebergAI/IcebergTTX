@@ -25,7 +25,7 @@ from app.models.exercise import Exercise, ExerciseState, ExerciseStateTransition
 from app.models.inject import Inject, InjectState
 from app.models.scenario import Scenario
 from app.models.user import User
-from app.schemas.scenario_json import InjectNode, ScenarioDefinition, TriggerComm
+from app.schemas.scenario_json import InjectNode, InjectOption, ScenarioDefinition, TriggerComm
 from app.services import schedule_service, task_queue
 from app.services.exercise_service import (
     create_exercise,
@@ -669,6 +669,74 @@ async def test_the_cursor_enqueue_rides_the_responses_transaction(
     assert len(await _release_jobs(session, escalate.id)) == 1
 
 
+async def test_cursor_reuses_waiting_release_but_rearms_after_claim(
+    session: AsyncSession, facilitator: User, participant: User,
+):
+    """A response should reuse the start job, but never rely on an in-flight worker."""
+    from app.services.response_service import submit_response
+
+    exercise = await _linear_scheduled_exercise(session, facilitator, participant, offset=30)
+    detect = await _inject_by_node(session, exercise.id, "detect")
+    escalate = await _inject_by_node(session, exercise.id, "escalate")
+    detect.state = InjectState.released
+    detect.released_at = datetime.now(UTC)
+    await schedule_service.schedule_exercise_injects(session, exercise)
+    await session.commit()
+    (original,) = await _release_jobs(session, escalate.id)
+
+    await submit_response(
+        session,
+        inject_id=detect.id,
+        exercise_id=exercise.id,
+        user_id=participant.id,
+        content="Investigating.",
+        group_id="it_ops",
+    )
+    await schedule_service.arm_cursor_reached_injects(session, exercise)
+    assert await _release_jobs(session, escalate.id) == [original]
+
+    connection = await session.connection()
+    await connection.execute(
+        text("UPDATE procrastinate_jobs SET status = 'doing' WHERE id = :id"),
+        {"id": original["id"]},
+    )
+    await schedule_service.arm_cursor_reached_injects(session, exercise)
+    assert [j["status"] for j in await _release_jobs(session, escalate.id)] == ["doing", "todo"]
+
+    # A later queued job cannot stand in for an earlier deadline.
+    escalate.release_offset_minutes = 0
+    await schedule_service.arm_cursor_reached_injects(session, exercise)
+    jobs = await _release_jobs(session, escalate.id)
+    assert len(jobs) == 3
+    assert jobs[-1]["scheduled_at"] <= task_queue.now() + timedelta(seconds=1)
+
+
+async def test_losing_release_worker_reloads_the_winners_state(
+    task_session: AsyncSession, facilitator: User, participant: User, monkeypatch,
+):
+    """Simulate a winning release not yet visible in the worker's identity map."""
+    from unittest.mock import Mock
+
+    from sqlalchemy import update
+
+    from app.services import audit_service
+
+    ex = await _make_exercise(task_session, facilitator, participant, offset=0, active=True)
+    inject = await _first_inject(task_session, ex.id)
+    await task_session.exec(
+        update(Inject)
+        .where(Inject.id == inject.id)
+        .values(state=InjectState.released, released_at=datetime.now(UTC))
+        .execution_options(synchronize_session=False)
+    )
+    assert inject.state == InjectState.pending
+    emit = Mock()
+    monkeypatch.setattr(audit_service, "emit", emit)
+    await task_queue.release_scheduled_inject(exercise_id=ex.id, inject_id=inject.id)
+    assert inject.state == InjectState.released
+    emit.assert_not_called()
+
+
 async def test_an_overdue_scheduled_inject_is_enqueued_for_now_when_the_cursor_arrives(
     client: AsyncClient,
     session: AsyncSession,
@@ -770,7 +838,9 @@ async def test_a_response_does_not_enqueue_the_branch_the_team_did_not_take(
     assert await _release_jobs(session, spread.id) == []
 
 
+@pytest.mark.parametrize("release_early", [False, True])
 async def test_scheduled_release_of_an_unreferenced_node_survives_the_first_response(
+    release_early: bool,
     client: AsyncClient,
     task_session: AsyncSession,
     facilitator: User,
@@ -794,6 +864,16 @@ async def test_scheduled_release_of_an_unreferenced_node_survives_the_first_resp
                 id="detect",
                 title="Anomaly detected",
                 content="Unusual outbound traffic.",
+                target_teams=["it_ops"],
+                options=[
+                    InjectOption(id="investigate", label="Investigate", next_inject_id="review"),
+                    InjectOption(id="close", label="Close"),
+                ],
+            ),
+            InjectNode(
+                id="review",
+                title="Review findings",
+                content="What did the investigation find?",
                 target_teams=["it_ops"],
             ),
             InjectNode(
@@ -819,22 +899,48 @@ async def test_scheduled_release_of_an_unreferenced_node_survives_the_first_resp
     detect = await _inject_by_node(task_session, exercise.id, "detect")
     press_call = await _inject_by_node(task_session, exercise.id, "press_call")
 
-    # The first response anywhere is what used to shut the orphan's release window.
-    await client.post(
+    review = await _inject_by_node(task_session, exercise.id, "review")
+    if release_early:
+        await task_queue.release_scheduled_inject(
+            exercise_id=exercise.id, inject_id=press_call.id
+        )
+
+    released = await client.post(
         f"/api/exercises/{exercise.id}/injects/{detect.id}/release",
         headers=AUTH(facilitator_token),
     )
-    await client.post(
-        f"/api/exercises/{exercise.id}/responses",
-        json={"inject_id": detect.id, "content": "Investigating."},
+    assert released.status_code == 200
+    responses = f"/api/exercises/{exercise.id}/responses"
+    chosen = await client.post(
+        responses,
+        json={"inject_id": detect.id, "content": "Checking.", "selected_option": "investigate"},
         headers=AUTH(participant_token),
     )
+    assert chosen.status_code == 201
+    cursor = chosen.json()["progression"]["cursors"][0]
+    assert cursor["current_node_id"] == "review"
 
-    await task_queue.release_scheduled_inject(
-        exercise_id=exercise.id, inject_id=press_call.id
-    )
-
+    if not release_early:
+        await task_queue.release_scheduled_inject(
+            exercise_id=exercise.id, inject_id=press_call.id
+        )
     assert press_call.state == InjectState.released
+
+    # Whether the press called before or after the choice, answering it resolves
+    # the interruption without losing the participants' chosen branch (#349).
+    answered = await client.post(
+        responses,
+        json={"inject_id": press_call.id, "content": "Acknowledged."},
+        headers=AUTH(participant_token),
+    )
+    assert answered.status_code == 201
+    assert press_call.state == InjectState.resolved
+    assert answered.json()["progression"]["cursors"][0] == cursor
+    followup = await client.post(
+        f"/api/exercises/{exercise.id}/injects/{review.id}/release",
+        headers=AUTH(facilitator_token),
+    )
+    assert followup.status_code == 200
 
 
 async def test_scheduled_release_fires_once_the_team_has_reached_the_inject(
