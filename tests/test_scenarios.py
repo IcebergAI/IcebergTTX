@@ -1,3 +1,5 @@
+from urllib.parse import unquote
+
 import pytest
 from httpx import AsyncClient
 from pydantic import ValidationError
@@ -45,6 +47,29 @@ def test_definition_rejects_duplicate_teams_and_unknown_audiences():
                 ]
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("sequence_order", -(2**31) - 1),
+        ("sequence_order", 2**31),
+        ("release_at_minutes", 2**31),
+    ],
+)
+def test_definition_rejects_out_of_range_inject_integers(field: str, value: int):
+    definition = _minimal_definition()
+    definition["injects"][0][field] = value
+    with pytest.raises(ValidationError, match=field):
+        ScenarioDefinition.model_validate(definition)
+
+
+@pytest.mark.parametrize(("order", "minutes"), [(-(2**31), 0), (2**31 - 1, 2**31 - 1)])
+def test_definition_accepts_inject_integer_boundaries(order: int, minutes: int):
+    definition = _minimal_definition()
+    definition["injects"][0].update(sequence_order=order, release_at_minutes=minutes)
+    node = ScenarioDefinition.model_validate(definition).injects[0]
+    assert (node.sequence_order, node.release_at_minutes) == (order, minutes)
 
 
 @pytest.mark.parametrize("delay", [-1, 86_401])
@@ -296,6 +321,24 @@ async def test_import_invalid_json_bad_reference(client: AsyncClient, facilitato
 
 
 # ── Export ────────────────────────────────────────────────────────────────────
+
+async def test_export_unicode_filename(client: AsyncClient, facilitator_token: str):
+    headers = _headers(facilitator_token)
+    title = '東京/演習 "🧊"'
+    created = await client.post(
+        "/api/scenarios", json=_minimal_definition(title=title), headers=headers
+    )
+    assert created.status_code == 201
+    scenario_id = created.json()["id"]
+    resp = await client.get(f"/api/scenarios/{scenario_id}/export", headers=headers)
+    assert resp.status_code == 200
+    disposition = resp.headers["content-disposition"]
+    assert disposition.isascii()
+    fallback, encoded = disposition.split("; filename*=UTF-8''")
+    assert fallback == f'attachment; filename="scenario_{scenario_id}.json"'
+    assert unquote(encoded) == "東京_演習 _🧊_.json"
+    assert resp.json()["title"] == title
+
 
 async def test_export_roundtrip(
     client: AsyncClient,

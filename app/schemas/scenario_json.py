@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import graphlib
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # Sanity bound on scenario size. Real tabletop scenarios have at most dozens of
 # injects; this guards against pathological or malicious payloads (#18). Set well
 # above any realistic scenario so legitimate authoring is never blocked.
 MAX_INJECTS = 5000
 MAX_TRIGGER_DELAY_SECONDS = 86_400
+
+# Scenario JSON is seeded into signed PostgreSQL INTEGER columns on Inject.
+_PG_INT_MIN = -(2**31)
+_PG_INT_MAX = 2**31 - 1
 
 
 def _normalized_id(value: str, field: str) -> str:
@@ -73,7 +77,7 @@ class InjectNode(BaseModel):
     title: str
     content: str
     target_teams: list[str] = []
-    sequence_order: int = 0
+    sequence_order: int = Field(default=0, ge=_PG_INT_MIN, le=_PG_INT_MAX)
     next_inject_id: str | None = None
     options: list[InjectOption] = []
     free_text_response: bool = True
@@ -82,7 +86,7 @@ class InjectNode(BaseModel):
     # Optional scheduled release (#116): minutes after exercise start at which this
     # inject auto-releases. None = manual-only. Purely a timing hint — it adds no graph
     # edge, so `_check_no_cycles` is unaffected.
-    release_at_minutes: int | None = None
+    release_at_minutes: int | None = Field(default=None, le=_PG_INT_MAX)
 
     @field_validator("id")
     @classmethod

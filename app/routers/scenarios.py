@@ -1,5 +1,7 @@
 import json
+import re
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
@@ -139,12 +141,17 @@ async def delete(scenario_id: int, _: FacilitatorDep, session: SessionDep):
 async def export(scenario_id: int, _: FacilitatorDep, session: SessionDep):
     scenario = await _get_or_404(session, scenario_id)
     definition = export_definition(scenario)
-    import re
-    safe = re.sub(r"[^\w\-]", "_", scenario.title.lower())
-    filename = f"{safe}.json"
+    fallback = re.sub(r"[^a-z0-9_-]", "_", scenario.title.lower()).strip("_")
+    if not fallback:
+        fallback = f"scenario_{scenario_id}"
+    disposition = f'attachment; filename="{fallback}.json"'
+    if not scenario.title.isascii():
+        # Keep the name readable for modern clients without putting Unicode in headers.
+        name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", scenario.title).strip(" .")
+        disposition += f"; filename*=UTF-8''{quote(name, safe='')}.json"
     return JSONResponse(
         content=definition.model_dump(),
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": disposition},
     )
 
 
