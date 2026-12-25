@@ -44,7 +44,8 @@ dependencies = [
     # Feature-flagged: only used when SMTP_* is configured. Raw socket — goes direct,
     # not through the httpx outbound-proxy layer (#97).
     "aiosmtplib>=3.0",
-    "procrastinate>=3.9",
+    # Revision c7d8e9f0a1b2 installs this package's SQL. Review migrations before a bump.
+    "procrastinate==3.10.0",
     "psycopg[binary]>=3.3.4",
 ]
 
