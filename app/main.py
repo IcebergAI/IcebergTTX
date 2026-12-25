@@ -25,6 +25,7 @@ from app.models import (  # noqa: F401
     email_settings,
     exercise,
     general_settings,
+    improvement,
     inject,
     inject_comment,
     launch_snapshot,
@@ -47,6 +48,7 @@ from app.routers import (
     exercises,
     general,
     health,
+    improvements,
     inject_comments,
     injects,
     llm,
@@ -317,6 +319,7 @@ app.include_router(users.router, prefix="/api")
 app.include_router(scenarios.router, prefix="/api")
 app.include_router(settings_router.router, prefix="/api")
 app.include_router(exercises.router, prefix="/api")
+app.include_router(improvements.router, prefix="/api")
 app.include_router(injects.router, prefix="/api")
 app.include_router(inject_comments.router, prefix="/api")
 app.include_router(responses.router, prefix="/api")

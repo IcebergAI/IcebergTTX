@@ -9,7 +9,9 @@ Sections with no data are returned as empty lists / ``None`` so the renderers ca
 collapse them gracefully.
 """
 
+import re
 from datetime import datetime
+from html import escape
 
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -208,6 +210,53 @@ async def build_report(
 _QUALITY_LABEL = {"good": "Good", "adequate": "Adequate", "poor": "Poor"}
 
 
+def _action_text(value: str) -> str:
+    """Keep free text on one line and prevent markup in the exported action list."""
+    line = escape(" ".join(value.splitlines()), quote=False)
+    return re.sub(r"([\\*_`~\[\]|])", r"\\\1", line)
+
+
+def _action_lines(actions: list[dict]) -> list[str]:
+    lines = ["## Improvement Actions", ""]
+    for status, label in (
+        ("identified", "Identified"),
+        ("in_progress", "In progress"),
+        ("closed", "Closed"),
+        ("validated", "Validated"),
+    ):
+        group = [action for action in actions if action["status"] == status]
+        lines.extend([f"### {label} ({len(group)})", ""])
+        for action in group:
+            owner = _action_text(action["owner_name"])
+            if not action["owner_active"]:
+                owner += " (no longer eligible)"
+            overdue = " (overdue)" if action["overdue"] else ""
+            lines.append(f"- **#{action['id']} · {_action_text(action['title'])}**")
+            lines.append(
+                f"  - Owner: {owner} · Due: {action['due_date']}{overdue} "
+                f"· Priority: {action['priority']}"
+            )
+            lines.append(
+                f"  - Source: EX-{action['exercise_id']} · {_action_text(action['source_label'])}"
+            )
+            for key, field in (
+                ("source_excerpt", "Observation"),
+                ("objective", "Objective"),
+                ("blocker", "Blocked"),
+                ("evidence", "Evidence"),
+            ):
+                if action[key]:
+                    lines.append(f"  - {field}: {_action_text(action[key])}")
+            if action["retest_exercise_id"]:
+                lines.append(
+                    f"  - Retest: EX-{action['retest_exercise_id']} · "
+                    f"{_action_text(action['retest_outcome'])}"
+                )
+        if group:
+            lines.append("")
+    return lines
+
+
 def render_markdown(report: dict) -> str:
     """Render the structured report to a Markdown document."""
     ex = report["exercise"]
@@ -305,6 +354,9 @@ def render_markdown(report: dict) -> str:
             lines.append("**Facilitator notes:**")
             lines.append(d["debrief_notes"])
             lines.append("")
+
+    if report.get("actions"):
+        lines.extend(_action_lines(report["actions"]))
 
     return "\n".join(lines).rstrip() + "\n"
 

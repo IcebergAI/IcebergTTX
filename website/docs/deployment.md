@@ -211,10 +211,19 @@ as the rollout takes, so **a migration must be forward-compatible across one rel
 add columns before writing them, and drop them a release after the code stops reading
 them.
 
+Migration `c91a65b30e24` adds the exercise action and revision tables without modifying
+existing rows. Finish upgrading replicas before recording actions. Older replicas cannot
+serve the register. To roll the application back, keep the tables and their contents.
+A schema downgrade drops both tables and loses all action history.
+
 ## Data growth and retention
 
-Two tables grow with traffic rather than with exercise activity, and both hold
-personal data:
+The action register stores a snapshot of every saved change with its actor and time.
+Those records follow the originating exercise and are separate from optional audit logs.
+They can include private observations, owner names and evidence. Include them when
+planning database backup, restore, retention and access to exported reports.
+
+Two other tables grow with traffic and hold personal data.
 
 - **`auditevent`** — one row per security-relevant event while `AUDIT_PERSIST` is on,
   carrying actor emails and source IPs. Unauthenticated endpoints (login, register,

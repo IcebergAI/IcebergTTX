@@ -25,6 +25,7 @@ from app.models import (  # noqa: F401
     email_settings,
     exercise,
     general_settings,
+    improvement,
     inject,
     inject_comment,
     launch_snapshot,

@@ -35,7 +35,7 @@ from app.schemas.api import (
     ReportSummaryState,
     TimelineEvent,
 )
-from app.services import audit_service
+from app.services import audit_service, improvement_service
 from app.services.access_control import (
     exercise_group_for_user,
     is_actual_facilitator,
@@ -469,6 +469,7 @@ async def _build_export(session: AsyncSession, exercise_id: int, current_user: U
 @router.get("/{exercise_id}/export")
 async def export_json(exercise_id: int, current_user: FacilitatorDep, session: SessionDep):
     data = await _build_export(session, exercise_id, current_user)
+    data["actions"] = await improvement_service.report_actions(session, exercise_id, history=True)
     audit_service.emit(
         "exercise.export",
         actor=current_user,
@@ -510,27 +511,27 @@ def _summary_public(s: ExecutiveSummary) -> ExecutiveSummaryPublic:
     return ExecutiveSummaryPublic.from_model(s)
 
 
-
+async def _owner_report(session: AsyncSession, exercise_id: int, current_user: User) -> dict:
+    await require_exercise_owner(session, exercise_id, current_user)
+    report = await build_report(session, exercise_id)
+    if report is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exercise not found")
+    # Keep private follow-up evidence out of the report used for AI drafting.
+    report["actions"] = await improvement_service.report_actions(session, exercise_id)
+    return report
 
 
 @router.get("/{exercise_id}/report")
 async def report_json(exercise_id: int, current_user: FacilitatorDep, session: SessionDep):
     """Structured after-action report data (facilitator-owner only, #113). Rendered by
     the print-friendly HTML view and available for programmatic use."""
-    await require_exercise_owner(session, exercise_id, current_user)
-    report = await build_report(session, exercise_id)
-    if report is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exercise not found")
-    return report
+    return await _owner_report(session, exercise_id, current_user)
 
 
 @router.get("/{exercise_id}/report.md")
 async def report_markdown(exercise_id: int, current_user: FacilitatorDep, session: SessionDep):
     """Markdown after-action report download (facilitator-owner only, #113)."""
-    await require_exercise_owner(session, exercise_id, current_user)
-    report = await build_report(session, exercise_id)
-    if report is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exercise not found")
+    report = await _owner_report(session, exercise_id, current_user)
     audit_service.emit(
         "exercise.export",
         actor=current_user,
