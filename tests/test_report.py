@@ -295,7 +295,8 @@ async def test_generate_and_edit_executive_summary(
     participant,
 ):
     from app.services.exercise_service import create_exercise, enrol_member, transition_state
-    from app.services.llm_service import generate_executive_summary
+    from app.services.llm_service import _run_summary_pipeline
+    from app.services.report_service import executive_summary_for_exercise
 
     ex = await create_exercise(
         session,
@@ -308,12 +309,24 @@ async def test_generate_and_edit_executive_summary(
     await transition_state(session, ex, ExerciseState.active)
     await _seed_completed(session, ex, participant)
 
-    # Generate directly at the service seam (as test_llm does for assessments).
-    with patch(
-        "app.services.llm_service.active_provider",
-        return_value=_fake_provider("The team contained the incident quickly."),
+    worker = AsyncSession(
+        await session.connection(), expire_on_commit=False, join_transaction_mode="create_savepoint"
+    )
+    transactions = []
+
+    async def complete(*args, **kwargs):
+        transactions.append(worker.in_transaction())
+        return "The team contained the incident quickly."
+
+    provider = _fake_provider("")
+    provider.complete.side_effect = complete
+    with (
+        patch("app.services.llm_service.active_provider", return_value=provider),
+        patch("app.services.llm_service.AsyncSession", return_value=worker),
     ):
-        summary = await generate_executive_summary(session, ex.id)
+        await _run_summary_pipeline(ex.id)
+    assert transactions == [False]
+    summary = await executive_summary_for_exercise(session, ex.id)
     assert summary is not None
     assert summary.llm_model == "test:model"
     assert summary.edited is False

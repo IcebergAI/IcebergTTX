@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from app.services import proxy
-from app.services.llm.base import register_adapter
+from app.services.llm.base import COMPLETION_TIMEOUT_SECONDS, register_adapter
 
 if TYPE_CHECKING:
     import httpx2
@@ -84,7 +84,10 @@ class AnthropicFamilyAdapter:
         if self.cfg.backend == "bedrock":
             try:
                 self._client = anthropic.AsyncAnthropicBedrock(
-                    aws_region=self.cfg.aws_region or None, http_client=http_client
+                    aws_region=self.cfg.aws_region or None,
+                    http_client=http_client,
+                    timeout=COMPLETION_TIMEOUT_SECONDS,
+                    max_retries=0,
                 )
             except (ImportError, AttributeError) as exc:
                 raise RuntimeError(
@@ -93,7 +96,10 @@ class AnthropicFamilyAdapter:
                 ) from exc
         else:
             self._client = anthropic.AsyncAnthropic(
-                api_key=self.cfg.api_key, http_client=http_client
+                api_key=self.cfg.api_key,
+                http_client=http_client,
+                timeout=COMPLETION_TIMEOUT_SECONDS,
+                max_retries=0,
             )
         return self._client
 

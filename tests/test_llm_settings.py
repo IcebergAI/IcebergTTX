@@ -125,13 +125,15 @@ async def test_llm_api_rejects_secret_fields_without_reflection(
 
 
 async def test_provider_test_uses_server_prompt_and_hides_exception_text(
-    client: AsyncClient, admin_token: str, monkeypatch
+    client: AsyncClient, admin_token: str, session, monkeypatch
 ):
     calls: list[tuple] = []
+    transactions = []
 
     class FailingProvider:
         async def complete(self, *args, **kwargs):  # noqa: ANN002, ANN003
             calls.append((args, kwargs))
+            transactions.append(session.in_transaction())
             raise RuntimeError("upstream leaked-token")
 
     monkeypatch.setattr("app.routers.llm.active_provider", lambda: FailingProvider())
@@ -141,6 +143,7 @@ async def test_provider_test_uses_server_prompt_and_hides_exception_text(
         headers=_bearer(admin_token),
     )
     assert response.status_code == 200
+    assert transactions == [False]
     assert response.json() == {"result": "error: RuntimeError"}
     assert "leaked-token" not in response.text
     assert calls == [

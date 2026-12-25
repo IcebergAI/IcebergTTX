@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from app.services import proxy
-from app.services.llm.base import register_adapter
+from app.services.llm.base import COMPLETION_TIMEOUT_SECONDS, register_adapter
 
 if TYPE_CHECKING:
     import httpx2
@@ -71,6 +71,8 @@ class OpenAICompatAdapter:
             api_key=self.cfg.api_key or "not-needed",
             base_url=self.cfg.base_url or None,
             http_client=self._http_client(),
+            timeout=COMPLETION_TIMEOUT_SECONDS,
+            max_retries=0,
         )
         return self._client
 

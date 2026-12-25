@@ -723,17 +723,22 @@ async def test_run_llm_pipeline_broadcasts_to_facilitator(
     async def _fake_send(exercise_id, message):
         broadcast_calls.append(message)
 
-    # run_llm_pipeline opens its own AsyncSession(engine). Patch the engine it
-    # imports with this test's AsyncConnection so its session shares the same
-    # open transaction and can see the uncommitted rows above.
-    test_engine = await session.connection()
+    # Track the worker session itself. The fixture's outer transaction stays open.
+    worker = AsyncSession(
+        await session.connection(), expire_on_commit=False, join_transaction_mode="create_savepoint"
+    )
+    transactions = []
+    replies = iter([_assessment_json(), _suggestion_json()])
 
+    async def complete(*args, **kwargs):
+        transactions.append(worker.in_transaction())
+        return next(replies)
+
+    provider = _fake_provider()
+    provider.complete.side_effect = complete
     with (
-        _patch(
-            "app.services.llm_service.active_provider",
-            return_value=_fake_provider(_assessment_json(), _suggestion_json()),
-        ),
-        _patch("app.services.llm_service.engine", test_engine),
+        _patch("app.services.llm_service.active_provider", return_value=provider),
+        _patch("app.services.llm_service.AsyncSession", return_value=worker),
         # Patch the projector's `manager`, not ws_manager's module attribute (#212).
         # llm_service used to import `manager` lazily *inside* the function, so patching
         # the module attribute was re-resolved at call time. The frames now terminate in
@@ -744,6 +749,7 @@ async def test_run_llm_pipeline_broadcasts_to_facilitator(
         mock_manager.send_to_facilitators = AsyncMock(side_effect=_fake_send)
         await run_llm_pipeline(response.id, inject.id, active_exercise.id)
 
+    assert transactions == [False, False]
     types = [c["type"] for c in broadcast_calls]
     assert "assessment_ready" in types
     assert "inject_suggested" in types
