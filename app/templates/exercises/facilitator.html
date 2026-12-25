@@ -382,6 +382,19 @@
                           x-text="assessments[resp.id].decision_quality"></span>
                   </div>
                   <p class="text-[12.5px] text-ink-soft" x-text="assessments[resp.id].assessment_text"></p>
+                  <template x-if="canCheckFollowUp(resp.id)">
+                    <div class="mt-2">
+                      <button type="button"
+                              class="btn btn-ghost px-3 text-[12px] disabled:opacity-50"
+                              :disabled="!!followUpBusy[resp.id]"
+                              :aria-describedby="'follow-up-' + resp.id"
+                              @click="checkFollowUp(resp.id)">Check follow-up</button>
+                      <p role="status"
+                         class="text-[12.5px] text-ink-soft"
+                         :id="'follow-up-' + resp.id"
+                         x-text="followUpNotice[resp.id]"></p>
+                    </div>
+                  </template>
                 </div>
               </template>
             </div>

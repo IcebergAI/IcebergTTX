@@ -202,20 +202,53 @@ def _needs_suggestion(definition, inject) -> bool:
     return bool(node and node.free_text_response)
 
 
-async def assessment_pipeline_complete(session: AsyncSession, response) -> bool:
-    """Manual retries should enqueue only unfinished work for the launched scenario."""
+async def _response_needs_suggestion(session: AsyncSession, response) -> bool:
     from app.models.inject import Inject
     from app.services.scenario_service import definition_for_exercise
 
+    inject = await session.get(Inject, response.inject_id)
+    if not inject or inject.exercise_id != response.exercise_id or not inject.scenario_node_id:
+        return False
+    definition = await definition_for_exercise(session, response.exercise_id)
+    return _needs_suggestion(definition, inject)
+
+
+async def assessment_pipeline_complete(session: AsyncSession, response) -> bool:
+    """Manual retries should enqueue only unfinished work for the launched scenario."""
     if await _existing_assessment(session, response, repair=True) is None:
         return False
     if await _existing_suggestion(session, response.id) is not None or active_provider() is None:
         return True
-    inject = await session.get(Inject, response.inject_id)
-    if not inject or inject.exercise_id != response.exercise_id or not inject.scenario_node_id:
-        return True
-    definition = await definition_for_exercise(session, response.exercise_id)
-    return not _needs_suggestion(definition, inject)
+    return not await _response_needs_suggestion(session, response)
+
+
+FollowUpStatus = Literal["unavailable", "not_applicable", "running", "complete", "retryable"]
+
+
+def _assessment_key(response_id: int) -> str:
+    return f"assess:{response_id}"
+
+
+async def follow_up_status(
+    session: AsyncSession, response, *, llm_enabled: bool
+) -> FollowUpStatus:
+    """Inspect one saved assessment on demand, without repairing pointers or queueing work."""
+    from app.services import task_queue
+
+    if not llm_enabled:
+        return "unavailable"
+    if await _existing_assessment(session, response) is None:
+        return "not_applicable"
+    if not await _response_needs_suggestion(session, response):
+        return "not_applicable"
+    # Read the result after the queue. A worker finishing between the reads
+    # must not make a just-saved suggestion look retryable.
+    running = await task_queue.job_in_flight(session, _assessment_key(response.id))
+    if await _existing_suggestion(session, response.id) is not None:
+        return "complete"
+    if active_provider() is None:
+        return "unavailable"
+    return "running" if running else "retryable"
 
 
 async def _assess_response_result(session, response, inject, definition, *, worker_owned=False):
@@ -428,7 +461,7 @@ async def queue_llm_pipeline(
     return await task_queue.defer_job_once(
         session,
         task_queue.TASK_ASSESS_RESPONSE,
-        queueing_lock=f"assess:{response_id}",
+        queueing_lock=_assessment_key(response_id),
         args={
             "response_id": response_id,
             "inject_id": inject_id,

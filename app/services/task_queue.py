@@ -132,6 +132,19 @@ async def defer_job(
     )
 
 
+async def job_in_flight(session: AsyncSession, queueing_lock: str) -> bool:
+    """Read the same waiting/running state used by the enqueue guard, without locking."""
+    connection = await session.connection()
+    found = await connection.scalar(
+        text(
+            "SELECT 1 FROM procrastinate_jobs "
+            "WHERE queueing_lock = :key AND status IN ('todo', 'doing') LIMIT 1"
+        ),
+        {"key": queueing_lock},
+    )
+    return found is not None
+
+
 async def defer_job_once(
     session: AsyncSession, task_name: str, *, queueing_lock: str, **kwargs: Any
 ) -> bool:
@@ -148,13 +161,7 @@ async def defer_job_once(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": f"icebergttx:enqueue:{queueing_lock}"},
     )
-    if await connection.scalar(
-        text(
-            "SELECT 1 FROM procrastinate_jobs "
-            "WHERE queueing_lock = :key AND status IN ('todo', 'doing') LIMIT 1"
-        ),
-        {"key": queueing_lock},
-    ):
+    if await job_in_flight(session, queueing_lock):
         return False
 
     # Retain the savepoint for producers on an older version during a rollout.

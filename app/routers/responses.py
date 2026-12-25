@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import select
@@ -21,8 +21,10 @@ from app.services.access_control import (
 )
 from app.services.inject_service import get_inject_or_404
 from app.services.llm_service import (
+    FollowUpStatus,
     assessment_payload,
     assessment_pipeline_complete,
+    follow_up_status,
     queue_llm_pipeline,
 )
 from app.services.progression_service import progression_snapshot
@@ -149,6 +151,24 @@ async def get_response(
     if current_user.role == UserRole.participant and r.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
     return response_payload(r)
+
+
+class FollowUpResult(TypedDict):
+    status: FollowUpStatus
+
+
+@router.get("/{response_id}/follow-up")
+async def get_follow_up(
+    exercise_id: int,
+    response_id: int,
+    current_user: FacilitatorDep,
+    session: SessionDep,
+) -> FollowUpResult:
+    exercise = await require_exercise_owner(session, exercise_id, current_user)
+    response = await session.get(Response, response_id)
+    if not response or response.exercise_id != exercise_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Response not found")
+    return {"status": await follow_up_status(session, response, llm_enabled=exercise.llm_enabled)}
 
 
 @router.post("/{response_id}/assess", status_code=status.HTTP_202_ACCEPTED)

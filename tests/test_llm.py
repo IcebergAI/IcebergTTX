@@ -458,6 +458,75 @@ async def test_get_assessment_returns_data(
     queue.assert_not_called()
 
 
+async def _assert_follow_up(client, url, headers, expected):
+    result = await client.get(f"{url}/follow-up", headers=headers)
+    assert result.status_code == 200
+    assert result.json() == {"status": expected}
+
+
+async def test_follow_up_status_is_owner_only_and_tracks_live_jobs(
+    client: AsyncClient,
+    facilitator_token: str,
+    second_facilitator_token: str,
+    participant_token: str,
+    active_exercise: Exercise,
+    session: AsyncSession,
+):
+    from app.models.assessment import ResponseAssessment
+    from app.services.exercise_service import create_exercise
+
+    exercise_id = active_exercise.id
+    inject_id = await _first_released_inject_id(client, facilitator_token, exercise_id)
+    response_id = (await _submit(client, participant_token, exercise_id, inject_id)).json()["id"]
+    base = f"/api/exercises/{exercise_id}/responses"
+    url = f"{base}/{response_id}"
+    headers = {"Authorization": f"Bearer {facilitator_token}"}
+    assert (await client.get(f"{url}/follow-up")).status_code == 401
+    for token in (participant_token, second_facilitator_token):
+        denied = await client.get(
+            f"{url}/follow-up", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert denied.status_code == 403
+    assert (await client.get(f"{base}/0/follow-up", headers=headers)).status_code == 404
+
+    other = await create_exercise(
+        session,
+        scenario_id=active_exercise.scenario_id,
+        title="Other exercise",
+        created_by=active_exercise.created_by,
+    )
+    wrong_exercise = f"/api/exercises/{other.id}/responses/{response_id}/follow-up"
+    assert (await client.get(wrong_exercise, headers=headers)).status_code == 404
+
+    provider = _fake_provider()
+    with patch("app.services.llm_service.active_provider", return_value=provider):
+        await _assert_follow_up(client, url, headers, "unavailable")
+        active_exercise.llm_enabled = True
+        await session.commit()
+        await _assert_follow_up(client, url, headers, "not_applicable")
+        session.add(ResponseAssessment(
+            response_id=response_id, llm_model="test:model", assessment_text="Saved"
+        ))
+        await session.commit()
+        with patch("app.services.llm_service.active_provider", return_value=None):
+            await _assert_follow_up(client, url, headers, "unavailable")
+
+        await _assert_follow_up(client, url, headers, "retryable")
+        retry = await client.post(f"{url}/assess", headers=headers)
+        assert retry.status_code == 202
+        assert retry.json() == {"detail": "Assessment queued"}
+        await _assert_follow_up(client, url, headers, "running")
+        connection = await session.connection()
+        for state, expected in (("doing", "running"), ("failed", "retryable")):
+            changed = await connection.execute(
+                text("UPDATE procrastinate_jobs SET status = :state WHERE queueing_lock = :key"),
+                {"state": state, "key": f"assess:{response_id}"},
+            )
+            assert changed.rowcount == 1
+            await _assert_follow_up(client, url, headers, expected)
+    provider.complete.assert_not_awaited()
+
+
 @pytest.mark.parametrize("free_text", [True, False])
 async def test_manual_assessment_retries_only_missing_suggestion(
     client: AsyncClient,
@@ -486,7 +555,8 @@ async def test_manual_assessment_retries_only_missing_suggestion(
         )
 
     path = f"/api/exercises/{exercise_id}"
-    url = f"{path}/responses/{response_id}/assess"
+    response_url = f"{path}/responses/{response_id}"
+    url = f"{response_url}/assess"
     headers = {"Authorization": f"Bearer {facilitator_token}"}
     args = (response_id, inject_id, exercise_id)
     provider = _fake_provider(_assessment_json(), TimeoutError(), _suggestion_json())
@@ -516,6 +586,12 @@ async def test_manual_assessment_retries_only_missing_suggestion(
         # A legacy row may have the assessment without its reverse pointer.
         response.assessment_id = None
         await session.commit()
+        await _assert_follow_up(
+            client, response_url, headers, "retryable" if free_text else "not_applicable"
+        )
+        # Reading status must not repair a legacy reverse pointer or start a retry.
+        assert response.assessment_id is None
+        queue.assert_not_awaited()
         if free_text:
             retry = await client.post(url, headers=headers)
             assert retry.status_code == 202
@@ -525,10 +601,12 @@ async def test_manual_assessment_retries_only_missing_suggestion(
             await llm_service._run_llm_pipeline(*args)
             suggestion = (await session.exec(suggestions)).one()
             assert suggestion.target_teams == ["it_ops"]
+            await _assert_follow_up(client, response_url, headers, "complete")
             rejected = await client.post(
                 f"{path}/suggested-injects/{suggestion.id}/reject", headers=headers
             )
             assert rejected.json()["status"] == "rejected"
+            await _assert_follow_up(client, response_url, headers, "complete")
 
         done = await client.post(url, headers=headers)
         assert done.status_code == 202
