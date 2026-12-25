@@ -1057,6 +1057,9 @@ def test_unread_badge_ignores_superseded_count_response(page: Page):
     unread = page.evaluate(
         """async () => {
           const nav = document.querySelector('.app')._x_dataStack[0];
+          // The socket's onOpen can finish its exercise refresh between our
+          // replies and request a third count. Live updates are tested above.
+          nav.disconnectWs?.();
           const originalFetch = window.fetch;
           const pending = [];
           window.fetch = (url, options) => {
