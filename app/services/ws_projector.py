@@ -147,18 +147,24 @@ async def on_inject_updated(session: AsyncSession, ev: InjectUpdated) -> None:
 
 @subscribe(InjectCommentCreated)
 async def on_inject_comment_created(session: AsyncSession, ev: InjectCommentCreated) -> None:
+    from app.models.inject import Inject
     from app.models.inject_comment import InjectComment
+    from app.services.access_control import comment_visible_to
     from app.services.inject_comment_service import comment_payload
 
     comment = await session.get(InjectComment, ev.comment_id)
     if comment is None:
         return _gone("comment", ev.comment_id)
+    if comment.exercise_id != ev.exercise_id:
+        return
+    inject = await session.get(Inject, comment.inject_id)
+    if inject is None:
+        return _gone("inject", comment.inject_id)
     payload = await comment_payload(session, comment)
     frame = _frame("inject_comment_created", ev.exercise_id, payload)
-    if comment.group_id:
-        await manager.broadcast_to_groups(ev.exercise_id, [comment.group_id], frame)
-    else:
-        await manager.broadcast_to_exercise(ev.exercise_id, frame)
+    await manager.send_matching(
+        ev.exercise_id, lambda c: comment_visible_to(comment, inject, c.role, c.group_id), frame
+    )
 
 
 @subscribe(ResponseSubmitted)

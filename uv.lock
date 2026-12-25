@@ -887,7 +887,7 @@ requires-dist = [
     { name = "openai", marker = "extra == 'llm-openai'", specifier = ">=3.6.0" },
     { name = "pip-audit", marker = "extra == 'dev'", specifier = ">=2.7" },
     { name = "playwright", marker = "extra == 'dev'", specifier = ">=1.52" },
-    { name = "procrastinate", specifier = ">=3.9" },
+    { name = "procrastinate", specifier = "==3.10.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.4" },
     { name = "pydantic-settings", specifier = ">=2.14.2" },
     { name = "pyjwt", specifier = ">=2.8" },

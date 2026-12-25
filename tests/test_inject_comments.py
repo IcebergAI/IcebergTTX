@@ -1,3 +1,6 @@
+from unittest.mock import AsyncMock
+
+import pytest
 from httpx import AsyncClient
 from httpx_ws import aconnect_ws
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -279,6 +282,54 @@ async def test_ws_broadcasts_inject_comment_to_facilitator(
     assert message["type"] == "inject_comment_created"
     assert message["payload"]["inject_id"] == inject["id"]
     assert message["payload"]["content"] == "Live comment."
+
+
+@pytest.mark.parametrize(
+    ("thread", "targets", "state", "recipients"),
+    [
+        (None, None, "released", {"facilitator", "observer", "unassigned"}),
+        ("it", None, "resolved", {"facilitator", "observer", "it"}),
+        ("it", ["legal"], "released", {"facilitator", "observer"}),
+        (None, None, "pending", {"facilitator"}),
+    ],
+)
+async def test_live_comment_respects_thread_and_parent_inject(
+    monkeypatch, thread, targets, state, recipients
+):
+    from app.models.inject import Inject, InjectState
+    from app.models.inject_comment import InjectComment
+    from app.services import ws_projector
+    from app.services.domain_events import InjectCommentCreated
+    from app.services.ws_manager import ConnectionManager
+
+    manager = ConnectionManager()
+    monkeypatch.setattr(ws_projector, "manager", manager)
+    sockets = {}
+    for user_id, (name, role, group) in enumerate([
+        ("facilitator", "facilitator", None),
+        ("observer", "observer", None),
+        ("unassigned", "participant", None),
+        ("it", "participant", "it"),
+        ("legal", "participant", "legal"),
+    ], start=1):
+        sockets[name] = AsyncMock()
+        await manager.connect(sockets[name], 1, user_id, role, group)
+
+    inject = Inject(
+        id=2, exercise_id=1, title="Brief", content="Text",
+        state=InjectState(state), target_teams=targets,
+    )
+    comment = InjectComment(
+        id=3, exercise_id=1, inject_id=2, user_id=6, content="Note", group_id=thread,
+    )
+    rows = {(Inject, 2): inject, (InjectComment, 3): comment}
+    session = AsyncMock()
+    session.get.side_effect = lambda model, key: rows.get((model, key))
+    await ws_projector.on_inject_comment_created(
+        session, InjectCommentCreated(exercise_id=1, comment_id=3)
+    )
+    for name, socket in sockets.items():
+        assert socket.send_json.await_count == int(name in recipients), name
 
 
 # ── Query-count ceilings (#263) ───────────────────────────────────────────────

@@ -560,6 +560,31 @@ def test_console_schedule_freeze_and_runtime_retry(page: Page):
     expect(clear).to_be_hidden()
 
 
+def test_launch_survives_real_commits_with_migration_triggers(page: Page):
+    """The live UI server runs the full Alembic schema, including deferred triggers."""
+    login_facilitator(page)
+    exercise_id = _make_exercise(page, _make_scenario(page))
+    path = f"/exercises/{exercise_id}"
+    digest = None
+    for action, expected in (
+        ("start", "active"),
+        ("pause", "paused"),
+        ("resume", "active"),
+        ("complete", "completed"),
+    ):
+        response = api_post(page, f"{path}/{action}")
+        assert response.status == 200, action
+        stored = api_get(page, path)
+        assert stored.status == 200, action
+        data = stored.json()
+        assert data["state"] == expected
+        assert data["launch_provenance"] == "exact"
+        if action == "start":
+            digest = data["launch_snapshot_digest"]
+            assert isinstance(digest, str) and len(digest) == 64
+        assert data["launch_snapshot_digest"] == digest
+
+
 def test_console_navigation_and_live_rail_after_pause(page: Page):
     login_facilitator(page)
     exercise_id = _make_exercise(page, _make_scenario(page))

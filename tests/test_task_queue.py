@@ -7,15 +7,28 @@ that the migration's way of executing a multi-statement script actually works.
 """
 
 import asyncio
+import hashlib
 import json
 from datetime import timedelta
+from importlib.metadata import version
 
 import pytest
+from procrastinate.schema import SchemaManager
 from sqlalchemy import text
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import engine
 from app.services import task_queue
+
+
+def test_queue_schema_matches_the_installed_migration_baseline() -> None:
+    # A fresh installation and a worker upgrade must agree on the queue schema.
+    # If this changes, preserve c7d8e9f0a1b2's SQL and migrate existing databases too.
+    assert version("procrastinate") == "3.10.0"
+    schema = SchemaManager.get_schema().encode("utf-8")
+    assert hashlib.sha256(schema).hexdigest() == (
+        "c70ec4b400a60ad9592787653aae5ae77ae41bf801d56b5bd2712751a07f2009"
+    )
 
 
 async def _jobs(session: AsyncSession, task_name: str) -> list[dict]:

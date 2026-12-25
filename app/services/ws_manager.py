@@ -123,6 +123,12 @@ class ConnectionManager:
             out.append(c)
         return out
 
+    async def send_matching(
+        self, exercise_id: int, predicate: Callable[[Connection], bool], message: dict
+    ) -> None:
+        """Send once per socket matching the projection's visibility rule."""
+        await self._send_to_many(self._matching(exercise_id, predicate), message)
+
     async def broadcast_to_exercise(
         self, exercise_id: int, message: dict, facilitator_message: dict | None = None
     ) -> None:

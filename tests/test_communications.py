@@ -268,6 +268,33 @@ async def test_list_comms_all_visible(
     assert "ICO Advisory" in subjects
 
 
+async def test_default_inbound_reaches_team_members_but_excludes_unassigned(
+    client: AsyncClient,
+    session: AsyncSession,
+    facilitator_token: str,
+    participant_token: str,
+    active_exercise: Exercise,
+):
+    unassigned = User(email="unassigned@example.test", display_name="Unassigned")
+    session.add(unassigned)
+    await session.flush()
+    member = await enrol_member(session, exercise=active_exercise, user_id=unassigned.id)
+    assert member.group_id is None
+    unassigned_token = create_access_token(subject=unassigned.email, role=unassigned.role.value)
+
+    sent = await _inject_comm(client, facilitator_token, active_exercise.id)
+    assert sent.status_code == 201
+    comm_id = sent.json()["id"]
+    path = f"/api/exercises/{active_exercise.id}/communications"
+    for token, visible in ((participant_token, True), (unassigned_token, False)):
+        headers = {"Authorization": f"Bearer {token}"}
+        inbox = await client.get(path, headers=headers)
+        assert inbox.status_code == 200
+        assert (comm_id in {c["id"] for c in inbox.json()}) is visible
+        detail = await client.get(f"{path}/{comm_id}", headers=headers)
+        assert detail.status_code == (200 if visible else 404)
+
+
 async def test_visibility_filtering(
     client: AsyncClient, facilitator_token: str, participant_token: str, active_exercise: Exercise
 ):
