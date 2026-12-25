@@ -129,12 +129,20 @@ class ExerciseMember(SQLModel, table=True):
     # DB level, matching Response/ExerciseProgress/InjectProgress and friends.
     __table_args__ = (
         UniqueConstraint("exercise_id", "user_id", name="uq_exercisemember_exercise_user"),
+        CheckConstraint(
+            "invitation_state IN ('untracked', 'pending', 'accepted', 'declined')",
+            name="ck_exercisemember_invitation_state",
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)
     exercise_id: int = Field(foreign_key="exercise.id", ondelete="CASCADE")
     user_id: int = Field(foreign_key="user.id", index=True)
     group_id: str | None = None
+    # Logistics only. Older replicas omit this field when enrolling a member.
+    invitation_state: str = Field(
+        default="untracked", sa_column_kwargs={"server_default": "untracked"}
+    )
     # Immutable attendance metadata: reporting must not be rewritten when an
     # administrator later changes the user's global role. Removing and re-enrolling
     # a user intentionally captures a new snapshot.

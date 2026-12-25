@@ -63,6 +63,7 @@ TASK_RELEASE_INJECT = "inject.release_scheduled"
 TASK_DELIVER_COMM = "comm.deliver_triggered"
 TASK_ASSESS_RESPONSE = "llm.assess_response"
 TASK_GENERATE_SUMMARY = "llm.generate_summary"
+TASK_PREPARATION_REMINDER = "exercise.preparation_reminder"
 
 QUEUE_DEFAULT = "default"
 
@@ -147,6 +148,16 @@ async def defer_job_once(
 
 
 # ── Tasks ─────────────────────────────────────────────────────────────────────
+
+
+@queue_app.task(name=TASK_PREPARATION_REMINDER)
+async def preparation_reminder(*, exercise_id: int, revision: int) -> None:
+    """Post a private reminder only for the current revision of a draft."""
+    from app.services.notice_service import deliver
+
+    async with AsyncSession(engine_for_session(), expire_on_commit=False) as session:
+        await deliver(session, exercise_id, revision)
+        await session.commit()
 
 
 @queue_app.task(name=TASK_RELEASE_INJECT)

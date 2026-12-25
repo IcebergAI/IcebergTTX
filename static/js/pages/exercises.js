@@ -21,6 +21,8 @@ document.addEventListener('alpine:init', () => {
     newLlmEnabled: false,
     creating: false,
     createError: '',
+    transitionError: '',
+    agenda: {},
 
     async init() {
       const me = await apiFetch('/auth/me');
@@ -29,10 +31,15 @@ document.addEventListener('alpine:init', () => {
       if (!meData) return;
       this.isF = meData.role === 'facilitator';
 
-      const [er, sr] = await Promise.all([
+      const [er, sr, agenda] = await Promise.all([
         apiFetch('/exercises'),
         this.isF ? apiFetch('/scenarios') : Promise.resolve(null),
+        this.isF ? apiFetch('/preparation/agenda').catch(() => null) : Promise.resolve(null),
       ]);
+      if (agenda?.ok) {
+        const items = await readJson(agenda, []);
+        this.agenda = Object.fromEntries(items.map(item => [item.exercise_id, item]));
+      }
       if (er && er.ok) this.exercises = await readJson(er, []);
       if (sr && sr.ok) this.scenarios = await readJson(sr, []);
       this.loading = false;
@@ -79,7 +86,21 @@ document.addEventListener('alpine:init', () => {
       }
     },
 
+    plannedTime(id) {
+      const item = this.agenda[id];
+      if (!item) return '';
+      const when = new Date(item.starts_at);
+      try {
+        return when.toLocaleString(undefined, {
+          timeZone: item.timezone, dateStyle: 'medium', timeStyle: 'short',
+        }) + ' · ' + item.timezone;
+      } catch {
+        return when.toISOString();
+      }
+    },
+
     async doTransition(ex, action) {
+      this.transitionError = '';
       const r = await apiFetch(`/exercises/${ex.id}/${action}`, { method: 'POST' });
       if (r && r.ok) {
         const updated = await r.json();
@@ -87,6 +108,9 @@ document.addEventListener('alpine:init', () => {
         if (idx !== -1) this.exercises[idx] = updated;
         // The rail caches the live set and never re-inits on soft-nav (#96).
         document.dispatchEvent(new CustomEvent('dt:exercises-changed'));
+      } else {
+        const data = await readJson(r, {});
+        this.transitionError = typeof data?.detail === 'string' ? data.detail : 'Could not change the exercise. Refresh and retry.';
       }
     },
 
@@ -373,6 +397,7 @@ document.addEventListener('alpine:init', () => {
   }));
 
   Alpine.data('facilitatorConsole', (exerciseId) => ({
+    transitionError: '',
     ...DT.uiHelpers,
     loading: true,
     exercise: null,
@@ -823,12 +848,16 @@ document.addEventListener('alpine:init', () => {
     },
 
     async transition(action) {
+      this.transitionError = '';
       const r = await apiFetch(`/exercises/${exerciseId}/${action}`, { method: 'POST' });
       if (r && r.ok) {
         this.exercise = await r.json();
         this._startClock();
         // The rail caches the live set and never re-inits on soft-nav (#96).
         document.dispatchEvent(new CustomEvent('dt:exercises-changed'));
+      } else {
+        const data = await readJson(r, {});
+        this.transitionError = typeof data?.detail === 'string' ? data.detail : 'Could not change the exercise. Refresh and retry.';
       }
     },
 

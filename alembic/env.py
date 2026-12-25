@@ -31,6 +31,7 @@ from app.models import (  # noqa: F401
     launch_snapshot,
     llm_settings,
     oidc_settings,
+    preparation,
     proxy_settings,
     rate_limit,
     report_summary,

@@ -135,6 +135,7 @@ async def test_every_task_name_is_registered_with_the_app():
         task_queue.TASK_DELIVER_COMM,
         task_queue.TASK_ASSESS_RESPONSE,
         task_queue.TASK_GENERATE_SUMMARY,
+        task_queue.TASK_PREPARATION_REMINDER,
     ):
         assert name in registered
 

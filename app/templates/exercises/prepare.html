@@ -1,0 +1,187 @@
+{% extends "base.html" %}
+{% block title %}Prepare exercise — IcebergTTX{% endblock %}
+
+{% block content %}
+<div x-data="exercisePreparation({{ exercise_id|tojson }})"
+     @beforeunload.window="ifPending($event)"
+     class="workspace text-sm [overflow-wrap:anywhere]">
+  <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+    <a href="/exercises" class="btn btn-ghost px-3 min-h-11">← Exercises</a>
+    <button class="btn btn-ghost px-3 min-h-11 disabled:opacity-50" @click="refresh()" :disabled="busy">Refresh</button>
+  </div>
+  <div class="flex flex-wrap items-end justify-between gap-4 mb-5">
+    <div class="min-w-0">
+      <div class="eyebrow eyebrow-accent mb-1">Draft · EX-{{ exercise_id }} · Preparation</div>
+      <h1 class="page-title" x-text="title"></h1>
+    </div>
+    <div x-show="ready" x-cloak class="flex flex-wrap items-center gap-3">
+      <span class="pill" :class="blocked ? 'pill-deny' : ''" x-text="summary"></span>
+      <button class="btn btn-primary min-h-11 px-4 disabled:opacity-50" @click="launch()"
+              :disabled="busy || blocked || pending">Start exercise</button>
+    </div>
+  </div>
+
+  <p x-show="error" x-cloak id="prep-error" x-ref="error" tabindex="-1" role="alert"
+     class="paper-soft text-crit p-3 rounded-lg mb-4" x-text="error"></p>
+  <p x-show="status" x-cloak id="prep-status" role="status"
+     class="paper-soft px-4 py-3 rounded-lg mb-4" x-text="status"></p>
+  <p x-show="pending" x-cloak class="mb-3 text-muted">
+    Save plan changes and add or deselect any roster choices before starting.
+  </p>
+
+  <fieldset :disabled="busy" x-show="ready" x-cloak class="min-w-0 space-y-4">
+    <form @submit.prevent="save()" class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <section class="surface p-4 sm:p-5 min-w-0">
+        <h2 class="section-title">Schedule</h2>
+        <p class="text-muted mt-2 mb-4">Optional. Clear the start to remove the schedule and reminder.
+          Start the exercise manually when ready.</p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="min-w-0">Local start
+            <input id="prep-start" type="datetime-local" x-model="plan.local_start" @input="timingChanged()"
+                   class="block mt-1 ring-rule rounded-md bg-surface p-2 w-full min-w-0 min-h-11">
+          </label>
+          <label class="min-w-0">Time zone (IANA)
+            <input id="prep-zone" type="text" required placeholder="Australia/Sydney" x-model="plan.timezone"
+                   @input="timingChanged()" class="block mt-1 ring-rule rounded-md bg-surface p-2 w-full min-w-0 min-h-11">
+          </label>
+          <label class="min-w-0">Duration in minutes
+            <input id="prep-duration" type="number" required min="1" max="1440" x-model="plan.duration_minutes"
+                   @input="planChanged()" class="block mt-1 ring-rule rounded-md bg-surface p-2 w-full min-h-11">
+          </label>
+          <label class="min-w-0">Creator reminder
+            <select id="prep-reminder" x-model="plan.reminder_minutes" :disabled="!plan.local_start"
+                    @change="planChanged()" class="block mt-1 ring-rule rounded-md bg-surface p-2 w-full min-h-11">
+              <option value="">Off</option>
+              <option value="15">15 minutes before</option>
+              <option value="60">1 hour before</option>
+              <option value="1440">1 day before</option>
+            </select>
+          </label>
+          <label class="min-w-0 sm:col-span-2">If clocks go back and this time occurs twice
+            <select id="prep-fold" x-model="plan.fold" :disabled="!plan.local_start"
+                    @change="planChanged()" class="block mt-1 ring-rule rounded-md bg-surface p-2 w-full min-h-11">
+              <option value="">Ask me if ambiguous</option>
+              <option value="0">First occurrence</option>
+              <option value="1">Second occurrence</option>
+            </select>
+          </label>
+        </div>
+        <p class="text-muted mt-3 text-[13px]">Reminders appear in the exercise creator’s private in-app notices.</p>
+        <p class="mono mt-3 text-xs" x-show="plan.starts_at" x-text="'Saved start · ' + plan.starts_at"></p>
+      </section>
+
+      <section class="surface min-w-0 p-4 sm:p-5">
+        <h2 class="section-title">Preflight checks</h2>
+        <p class="text-muted mt-2 mb-2">Select checks to require before launch. Other failures are warnings.
+          Results reflect the saved plan.</p>
+        <template x-for="check in checks" :key="check.code">
+          <div class="py-2 border-b rule last:border-0">
+            <div class="flex items-center justify-between flex-wrap gap-x-2">
+              <div class="flex items-center flex-wrap gap-2">
+                <strong x-text="check.label"></strong>
+                <span class="pill" :class="check.passed ? '' : (check.required ? 'pill-deny' : 'pill-fail')"
+                      x-text="check.passed ? 'Passed' : (check.required ? 'Blocked' : 'Warning')"></span>
+              </div>
+              <label class="flex items-center gap-2 min-h-11 cursor-pointer text-[13px]">
+                <input type="checkbox" :id="'prep-required-' + check.code" :value="check.code"
+                       x-model="required" @change="planChanged()" :aria-label="'Require ' + check.label"
+                       class="accent-accent-ink size-4">
+                Required
+              </label>
+            </div>
+            <p class="text-muted text-[13px]" x-text="check.detail"></p>
+          </div>
+        </template>
+      </section>
+      <div class="lg:col-span-2 flex flex-wrap items-center gap-3">
+        <button type="submit" :disabled="!dirty" class="btn btn-primary px-4 min-h-11 disabled:opacity-50">Save plan</button>
+        <span class="text-muted" x-text="dirty ? 'Unsaved schedule or check settings' : 'Saves the schedule and required checks together.'"></span>
+      </div>
+    </form>
+
+    <details class="surface p-4 sm:px-5">
+      <summary class="cursor-pointer font-semibold min-h-11 leading-[44px]">People</summary>
+      <p class="text-muted mb-3">Choose a completed exercise to preview its roster. Select each person to confirm
+        their current role and team for this run. Unassigned means no team, even if they had one before.</p>
+      <label x-show="sources.length" class="block">Reuse roster from
+        <select id="prep-source" @change="preview($event.target)" :value="source"
+                class="block w-full min-w-0 mt-1 min-h-11 bg-surface p-2 rounded-md ring-rule disabled:opacity-50">
+          <option value="">Choose a completed exercise</option>
+          <template x-for="item in sources" :key="item.id">
+            <option :value="item.id" x-text="'EX-' + item.id + ' · ' + item.title"></option>
+          </template>
+        </select>
+      </label>
+      <p x-show="!sources.length" class="text-muted">No completed exercises available.</p>
+      <p x-show="previewed && !candidates.length" class="mt-3">No eligible people on this roster.</p>
+      <template x-for="person in candidates" :key="person.user_id">
+        <div class="grid grid-cols-1 sm:grid-cols-2 items-center gap-2 py-3 border-b rule">
+          <label class="flex items-center gap-3 min-h-11">
+            <input type="checkbox" :id="'prep-pick-' + person.user_id" x-model="person.selected"
+                   :disabled="person.already_enrolled" @change="resetTeamIfUnchecked(person, $event.target)"
+                   class="size-4 shrink-0 accent-accent-ink">
+            <span><strong x-text="personLabel(person)"></strong> · <span x-text="person.role"></span>
+              <span class="block text-muted text-[13px]" x-text="person.already_enrolled ? 'Already enrolled' : 'Previously ' + person.prior_role + ' · ' + (person.prior_group_id || 'Unassigned')"></span>
+            </span>
+          </label>
+          <label class="min-w-0" x-show="!person.already_enrolled">Team for this run
+            <select :id="'prep-team-' + person.user_id" x-model="person.team" :disabled="!person.selected"
+                    :aria-label="'Team for this run · ' + personLabel(person)"
+                    class="block w-full min-w-0 mt-1 min-h-11 bg-surface p-2 rounded-md ring-rule disabled:opacity-50">
+              <option value="">Unassigned</option>
+              <template x-for="team in teams" :key="team.id">
+                <option :value="team.id" x-text="team.label"></option>
+              </template>
+            </select>
+          </label>
+        </div>
+      </template>
+      <div x-show="candidates.length" class="flex flex-wrap items-center gap-3 my-3">
+        <button type="button" class="btn btn-primary px-3 min-h-11 disabled:opacity-50"
+                @click="addSelected()" :disabled="!selected.length || selected.length > 50">Add selected</button>
+        <span class="text-muted" x-text="selected.length + ' selected · up to 50 at once'"></span>
+      </div>
+      <h3 class="section-title mt-5">Current roster</h3>
+      <p class="text-muted mt-2">Invitation changes save immediately. They only track replies.
+        Nothing is sent and access stays the same.</p>
+      <p x-show="!members.length" class="text-muted mt-3">No members yet.</p>
+      <template x-for="member in members" :key="member.member_id">
+        <div class="grid grid-cols-1 sm:grid-cols-2 items-center gap-2 py-3 border-b rule">
+          <div>
+            <strong x-text="personLabel(member)"></strong> · <span x-text="member.role"></span>
+            <span class="pill" :class="teamColor(member.group_id)" x-text="member.group_id || 'Unassigned'"></span>
+            <span x-show="!member.active" class="pill pill-fail">Inactive</span>
+          </div>
+          <label class="min-w-0">Invitation
+            <select :id="'prep-invite-' + member.user_id" :aria-label="'Invitation for ' + personLabel(member)"
+                    :value="member.invitation_state" @change="invite(member, $event.target)"
+                    class="block w-full min-w-0 mt-1 min-h-11 bg-surface p-2 rounded-md ring-rule disabled:opacity-50">
+              <option value="untracked">Untracked</option>
+              <option value="pending">Pending</option>
+              <option value="accepted">Accepted</option>
+              <option value="declined">Declined</option>
+            </select>
+          </label>
+        </div>
+      </template>
+      <a href="/exercises/{{ exercise_id }}/facilitate" class="btn btn-ghost mt-3 px-3 min-h-11">Manage members in console</a>
+    </details>
+
+    <details class="surface p-4 sm:px-5">
+      <summary class="cursor-pointer font-semibold min-h-11 leading-[44px]">Delivery</summary>
+      <p class="text-muted mb-3">Test a private in-app notice to yourself without starting the exercise.
+        Repeat tests show the same receipt until the plan changes. No external messages are sent.</p>
+      <button type="button" class="btn btn-ghost px-3 min-h-11 disabled:opacity-50"
+              :disabled="dirty" @click="rehearse()">Test delivery</button>
+      <span x-show="dirty" class="ml-2 text-muted">Save the plan first.</span>
+      <template x-for="notice in notices" :key="notice.kind">
+        <p class="mt-3 flex flex-wrap items-center gap-2" data-testid="prep-receipt">
+          <strong x-text="notice.kind === 'rehearsal' ? 'Delivery test' : 'Reminder'"></strong>
+          <span class="pill" x-text="notice.outcome"></span>
+          <time :datetime="notice.created_at" class="mono text-xs" x-text="fmtTime(notice.created_at)"></time>
+        </p>
+      </template>
+    </details>
+  </fieldset>
+</div>
+{% endblock %}

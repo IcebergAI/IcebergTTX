@@ -117,7 +117,7 @@ async def transition_state_with_history(
     """
     if exercise.state == ExerciseState.draft and new_state == ExerciseState.active:
         try:
-            exercise = await freeze_launch_configuration(session, exercise)
+            exercise = await freeze_launch_configuration(session, exercise, actor_id=actor_id)
         except Exception:
             await session.rollback()
             raise
@@ -271,6 +271,7 @@ async def enrol_member(
     exercise: Exercise,
     user_id: int,
     group_id: str | None = None,
+    explicit_unassigned: bool = False,
     commit: bool = True,
 ) -> ExerciseMember:
     assert exercise.id is not None
@@ -301,7 +302,7 @@ async def enrol_member(
 
     resolved_group_id = (
         normalized_group_id
-        if normalized_group_id is not None
+        if normalized_group_id is not None or explicit_unassigned
         else await default_group_for_user(session, exercise, user)
     )
     member = ExerciseMember(

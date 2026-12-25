@@ -276,7 +276,7 @@ async def build_launch_content(
 
 
 async def freeze_launch_configuration(
-    session: AsyncSession, exercise: Exercise
+    session: AsyncSession, exercise: Exercise, *, actor_id: int | None = None
 ) -> Exercise:
     """Freeze draft configuration in the same transaction as draft -> active."""
     scenario, locked = await lock_configuration_owner(session, exercise)
@@ -291,6 +291,23 @@ async def freeze_launch_configuration(
             detail="Draft already references a launch snapshot",
         )
     assert locked.id is not None
+    # Check the latest roster and policy under the same lock as the snapshot.
+    # A stale preparation page must never be sufficient to bypass a required check.
+    from app.models.preparation import ExercisePlan
+    from app.services import preflight_service
+
+    plan = await session.get(ExercisePlan, locked.id, populate_existing=True)
+    if plan is not None and plan.required_checks:
+        checks = await preflight_service.checks(
+            session, locked, actor_id or locked.created_by, plan, launching=True
+        )
+        blocked = [item.label for item in checks if item.required and not item.passed]
+        if blocked:
+            raise HTTPException(
+                status_code=409,
+                detail="Review the required preparation checks before starting. "
+                + ", ".join(blocked),
+            )
     injects, members, communications = await _locked_launch_rows(session, locked.id)
     content = await build_launch_content(
         session,

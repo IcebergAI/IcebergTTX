@@ -1381,3 +1381,65 @@ def test_concurrent_action_updates_preserve_stale_review_drafts(page: Page):
         (1, "Original"),
         (2, winner),
     ]
+
+
+def test_prepare_draft_and_launch_on_phone(page: Page):
+    login_facilitator(page)
+    scenario = _make_scenario(page)
+    source = _make_exercise(page, scenario, "Previous shift")
+    _enrol_participant(page, source)
+    member = api_get(page, f"/exercises/{source}/members").json()[0]["user_id"]
+    for step in ("start", "complete"):
+        assert api_post(page, f"/exercises/{source}/{step}").ok
+    path = f"/exercises/{_make_exercise(page, scenario, 'Next shift')}"
+    prep = f"{path}/preparation"
+
+    def button(name: str):
+        return page.get_by_role("button", name=name, exact=True)
+
+    page.set_viewport_size({"width": 320, "height": 720})
+    page.goto(f"{BASE}{path}/prepare")
+    status = page.locator("#prep-status")
+    start = page.locator("#prep-start")
+    page.locator("#prep-zone").fill("America/New_York")
+    start.fill("2030-03-10T02:30")  # Skipped by the spring clock change.
+    page.locator("#prep-required-delivery").check()
+    with page.expect_response(_api_url(f"{prep}/plan")) as rejected:
+        button("Save plan").click()
+    assert rejected.value.status == 422
+    expect(page.locator("#prep-error")).to_contain_text("does not exist")
+    expect(start).to_have_value("2030-03-10T02:30")
+    assert api_get(page, prep).json()["plan"]["revision"] == 0
+
+    start.fill("2030-03-10T03:30")
+    button("Save plan").click()
+    expect(status).to_have_text("Plan saved.")
+    page.locator("summary").filter(has_text="People").click()
+    page.locator("#prep-source").select_option(str(source))
+    pick = page.locator(f"#prep-pick-{member}")
+    expect(pick).to_be_visible()
+    expect(pick).not_to_be_checked()
+    pick.check()
+    page.locator(f"#prep-team-{member}").select_option("it_ops")
+    assert api_get(page, f"{path}/members").json() == []
+    button("Add selected").click()
+    expect(status).to_have_text("Added 1 member.")
+    (enrolled,) = api_get(page, f"{path}/members").json()
+    assert (enrolled["user_id"], enrolled["group_id"]) == (member, "it_ops")
+
+    launch = button("Start exercise")
+    expect(launch).to_be_disabled()
+    page.locator("summary").filter(has_text="Delivery").click()
+    button("Test delivery").click()
+    expect(status).to_have_text("Delivery test passed.")
+    saved = api_get(page, prep).json()
+    assert saved["plan"]["local_start"] == "2030-03-10T03:30"
+    (receipt,) = saved["notices"]
+    assert receipt["kind"] == "rehearsal" and receipt["outcome"] == "delivered"
+    assert receipt["revision"] == saved["plan"]["revision"] == 1
+    assert page.evaluate(
+        "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+    )
+    launch.click()
+    page.wait_for_url(f"{BASE}{path}/facilitate")
+    assert api_get(page, path).json()["state"] == "active"

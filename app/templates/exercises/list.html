@@ -63,6 +63,9 @@
     </div>
   </div>
 
+  <p x-cloak x-show="transitionError" x-text="transitionError" role="alert"
+     class="text-red-700 text-sm break-words mb-3"></p>
+
   <!-- Exercise list -->
   <div x-show="loading" class="smallcaps text-faint py-8 text-center">Loading…</div>
 
@@ -77,10 +80,10 @@
     </template>
 
     <template x-for="ex in exercises" :key="ex.id">
-      <div class="px-5 py-4 flex items-center gap-4 border-b rule last:border-b-0">
-        <div class="flex-1 min-w-0">
-          <div class="flex items-center gap-2.5">
-            <span class="text-[14px] font-medium" x-text="ex.title"></span>
+      <div class="px-5 py-4 flex flex-wrap items-center gap-3 border-b rule last:border-b-0">
+        <div class="min-w-0 w-full md:flex-1">
+          <div class="flex flex-wrap items-center gap-2.5">
+            <span class="text-[14px] font-medium break-words min-w-0" x-text="ex.title"></span>
             <span class="pill" :class="stateBadgeClass(ex.state)">
               <span x-show="ex.state === 'active'" class="live-dot"></span>
               <span x-show="ex.state !== 'active'" class="dot" :class="stateDotClass(ex.state)"></span>
@@ -89,9 +92,20 @@
           </div>
           <div class="mono text-[11.5px] text-muted mt-0.5"
                x-text="'EX-' + padId(ex.id, 3) + (ex.started_at ? ' · started ' + fmtTime(ex.started_at) : '')"></div>
+          <template x-if="isF && ex.state === 'draft'">
+            <div class="mt-1 flex flex-wrap items-center gap-2 text-[13px]">
+              <a :href="'/exercises/' + ex.id + '/prepare'" class="btn btn-ghost px-3">Prepare</a>
+              <template x-if="agenda[ex.id]">
+                <span class="min-w-0 break-words">
+                  <span x-show="agenda[ex.id].reminded" class="pill is-warn">Reminder</span>
+                  <span x-text="plannedTime(ex.id)"></span>
+                </span>
+              </template>
+            </div>
+          </template>
         </div>
 
-        <div class="flex items-center gap-2 shrink-0">
+        <div class="flex flex-wrap items-center gap-2">
           <!-- Lifecycle buttons (facilitator only) -->
           <template x-if="isF">
             <div class="flex gap-1.5">
