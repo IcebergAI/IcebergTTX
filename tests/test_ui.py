@@ -745,6 +745,176 @@ def test_mobile_runtime_scenario_time_create_edit_and_clear(page: Page, width: i
     observer.close()
 
 
+def test_console_and_navigation_process_the_same_transition_independently(page: Page):
+    login_facilitator(page)
+    eid = _make_exercise(page, _make_scenario(page))
+    assert api_post(page, f"/exercises/{eid}/start").ok
+    page.evaluate(f"document.cookie = 'dt_current_exercise={eid}; path=/'")
+    page.goto(f"{BASE}/exercises/{eid}/facilitate")
+    page.wait_for_function(
+        """() => ['.app', '.fac-console'].every(
+            s => document.querySelector(s)?._x_dataStack?.[0]?.wsConnected)"""
+    )
+
+    # Both real sockets subscribe to this exercise. Deliver the same transition
+    # to the navigation first, then ensure closing the console leaves it connected.
+    result = page.get_by_test_id("facilitator-console").evaluate(
+        """el => {
+            const nav = document.querySelector('.app')._x_dataStack[0];
+            const screen = el._x_dataStack[0];
+            const socket = nav.ws, close = nav.disconnectWs;
+            const before = nav.exercisesRequestGeneration;
+            const data = JSON.stringify({type: 'exercise_state_change',
+              exercise_id: nav.wsExerciseId, payload: {transition_id: 901, new_state: 'paused'}});
+            for (const target of [nav, screen]) {
+              target.ws.dispatchEvent(new MessageEvent('message', {data}));
+            }
+            screen.disconnectWs?.();
+            return [screen.exercise.state, screen.ws === null, nav.ws === socket,
+                    nav.disconnectWs === close, socket.readyState === WebSocket.OPEN,
+                    nav.exercisesRequestGeneration - before];
+        }"""
+    )
+    assert result == ["paused", True, True, True, True, 1]
+
+
+def test_reconnect_snapshot_preserves_saved_scenario_time(page: Page):
+    login_facilitator(page)
+    path = f"/exercises/{_make_exercise(page, _make_scenario(page))}"
+    assert api_post(page, f"{path}/start").ok
+    created = api_post(
+        page,
+        f"{path}/injects",
+        {
+            "title": "Earlier call",
+            "content": "Message",
+            "scenario_time_offset_minutes": -65,
+        },
+    )
+    assert created.status == 201
+    page.goto(f"{BASE}{path}/facilitate")
+    rows = page.get_by_test_id("facilitator-pane-injects").locator(".node")
+    row = rows.filter(has_text="Earlier call")
+    expect(row.get_by_text("Scenario T-1h 05m", exact=True)).to_be_visible()
+
+    # Isolate the reconnect read from socket echoes. A second row known only to the
+    # server proves the console still consumes the rest of the delayed snapshot.
+    console = page.get_by_test_id("facilitator-console")
+    page.wait_for_function("() => !!document.querySelector('.fac-console')._x_dataStack[0].ws")
+    console.evaluate("el => el._x_dataStack[0].disconnectWs()")
+    assert api_post(page, f"{path}/injects", {"title": "New notice", "content": "Update"}).ok
+    refresh = console.evaluate_handle(
+        """async (el, path) => {
+          const original = window.fetch;
+          let release, captured;
+          const gate = new Promise(resolve => { release = resolve; });
+          window.fetch = (url, options) => {
+            const response = original(url, options);
+            if (url !== path) return response;
+            captured = response;
+            return gate.then(() => response);
+          };
+          try {
+            const pending = el._x_dataStack[0].load();
+            const snapshot = await (await captured).clone().json();
+            return {snapshot, finish() { release(); return pending; }};
+          } finally {
+            window.fetch = original;
+          }
+        }""",
+        f"/api{path}/injects",
+    )
+    stale = refresh.evaluate("r => r.snapshot.find(i => i.title === 'Earlier call')")
+    assert stale["scenario_time_offset_minutes"] == -65
+    notice = rows.filter(has_text="New notice")
+    expect(notice).to_have_count(0)
+    row.get_by_text("Edit scenario time", exact=True).click()
+    minutes = row.locator('[name="minutes"]')
+    minutes.fill("0")
+    url = _api_url(f"{path}/injects/{created.json()['id']}/scenario-time")
+    with page.expect_response(url) as saved:
+        row.get_by_role("button", name="Save", exact=True).click()
+    assert saved.value.ok
+    label = row.get_by_text("Scenario T+0m", exact=True)
+    expect(label).to_be_visible()
+    refresh.evaluate("r => r.finish()")
+    expect(notice).to_be_visible()
+    expect(label).to_be_visible()
+    expect(minutes).to_have_value("0")
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "field", "first"),
+    [
+        ("scenario-time", "scenario_time_offset_minutes", 0),
+        ("schedule", "release_offset_minutes", 45),
+    ],
+)
+def test_delayed_time_patch_keeps_newer_socket_edit(
+    page: Page, endpoint: str, field: str, first: int
+):
+    login_facilitator(page)
+    path = f"/exercises/{_make_exercise(page, _make_scenario(page))}"
+    assert api_post(page, f"{path}/start").ok
+    created = api_post(page, f"{path}/injects", {"title": "Later call", "content": "Update"})
+    assert created.status == 201 and created.json()["state"] == "pending"
+    inject_id = created.json()["id"]
+    url = _api_url(f"{path}/injects/{inject_id}/{endpoint}")
+    page.goto(f"{BASE}{path}/facilitate")
+    page.wait_for_function(
+        "() => document.querySelector('.fac-console')?._x_dataStack?.[0]?.wsConnected"
+    )
+    row = (
+        page.get_by_test_id("facilitator-pane-injects")
+        .locator(".node")
+        .filter(has_text="Later call")
+    )
+    if endpoint == "scenario-time":
+        row.get_by_text("Edit scenario time", exact=True).click()
+        row.locator('[name="minutes"]').fill(str(first))
+        save = row.get_by_role("button", name="Save", exact=True)
+        earlier = row.get_by_text("Scenario T+0m", exact=True)
+        newer = row.get_by_text("Scenario T+30m", exact=True)
+    else:
+        row.get_by_role("button", name="Schedule an automatic release").click()
+        row.get_by_label("Release at").fill(str(first))
+        save = row.get_by_role("button", name="Set", exact=True)
+        earlier = row.get_by_title("Auto-releases at 45 min")
+        newer = row.get_by_title("Auto-releases at 30 min")
+
+    # Delay only the first HTTP acknowledgement. Both socket updates arrive normally.
+    gate = page.evaluate_handle(
+        """target => {
+          const original = window.fetch;
+          let release;
+          const held = new Promise(resolve => { release = resolve; });
+          window.fetch = async (url, options) => {
+            const response = await original(url, options);
+            if (options?.method === 'PATCH' && new URL(url, location.href).href === target) {
+              await held;
+            }
+            return response;
+          };
+          return () => { window.fetch = original; release(); };
+        }""",
+        url,
+    )
+    try:
+        with page.expect_response(url) as committed:
+            save.click()
+        assert committed.value.ok and committed.value.json()[field] == first
+        expect(save).to_be_disabled()
+        expect(earlier).to_be_visible()
+        changed = page.request.patch(url, headers={"Origin": BASE}, data={field: 30})
+        assert changed.ok and changed.json()["state"] == "pending"
+        expect(newer).to_be_visible()
+    finally:
+        gate.evaluate("release => release()")
+    expect(save).to_be_enabled()
+    expect(newer).to_be_visible()
+    expect(row.get_by_role("button", name="Release", exact=True)).to_be_enabled()
+
+
 def test_facilitator_console_mobile_panes_are_reachable_without_overflow(page: Page):
     """The phone layout exposes each console pane without a page-wide x-scroll (#135)."""
     page.set_viewport_size({"width": 390, "height": 844})

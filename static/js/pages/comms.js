@@ -13,6 +13,8 @@ document.addEventListener('alpine:init', () => {
     showCompose: false,
     showSend: false,
     ws: null,
+    disconnectWs: null,
+    wsTransition: null,
     wsConnected: false,
     wsAccessDenied: false,  // set on a terminal 4003 close (removed/denied) (#264)
     pingInterval: null,

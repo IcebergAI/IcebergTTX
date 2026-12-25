@@ -21,7 +21,10 @@ document.addEventListener('alpine:init', () => {
     summarySavedTimeout: null,
     // ws lifecycle (managed by DT.connectExerciseWs)
     ws: null,
+    disconnectWs: null,
+    wsTransition: null,
     wsConnected: false,
+    wsAccessDenied: false,
     pingInterval: null,
     reconnectTimeout: null,
     destroyed: false,

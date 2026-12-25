@@ -98,6 +98,13 @@ def test_open_and_reconnect_refresh_without_clobbering_frames_or_drafts():
 @skipUnless(shutil.which("node"), "Node.js required")
 def test_console_inbox_and_report_reconcile_on_open():
     run_client("""
+        // Alpine assigns undeclared properties to an enclosing component.
+        for (const scope of [pages.sidebarNav(), pages.facilitatorConsole(7),
+            pages.participantView(7), pages.commsInbox(7), pages.afterActionReport(7)]) {
+            for (const key of ['disconnectWs', 'wsTransition', 'wsAccessDenied']) {
+                assert.ok(Object.hasOwn(scope, key), key);
+            }
+        }
         const consolePage = pages.facilitatorConsole(7);
         await consolePage.init();
         consolePage.scheduleDraft[1] = '15';
