@@ -690,6 +690,22 @@ k8s/                 # Kustomize base/ (cloud-agnostic manifests) + overlays/ (n
 7. **Complete, review and export** — Complete, then use the review timeline, the generated
    report, or export the transcript (JSON) / responses (CSV)
 
+### Prepare a draft
+
+Open **Prepare** from Exercises to set a local start time, time zone and duration.
+The facilitator still starts the run manually. Only the creator sees their private
+reminder on the exercise list, while they remain an active facilitator. A late
+reminder can arrive until the planned slot ends. Preparation sends no email.
+
+To reuse a completed exercise’s roster, select the people to add and confirm their
+current roles and team assignments. Previewing the roster enrols nobody. Recording
+an invitation response does not change access.
+
+Readiness checks warn by default. Only checks marked required for that draft can
+block Start. If delivery is required, the facilitator who starts the run must
+successfully rehearse a private in-app notice on the current plan revision.
+Repeat the rehearsal after changing the plan.
+
 See [/help](/help) for full documentation including the scenario JSON schema, or the
 [documentation site](https://icebergai.github.io/IcebergTTX/) for the facilitator guide and
 scenario cookbook.

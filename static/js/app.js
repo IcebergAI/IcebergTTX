@@ -98,6 +98,9 @@ function shouldSoftNavigate(event, anchor) {
   const url = new URL(anchor.href, window.location.href);
   if (!['http:', 'https:'].includes(url.protocol)) return false;
   if (url.origin !== window.location.origin) return false;
+  // Keep unsaved preparation edits under the browser's beforeunload guard on Back too.
+  const preparation = /^\/exercises\/\d+\/prepare\/?$/;
+  if (preparation.test(url.pathname) || preparation.test(window.location.pathname)) return false;
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/static/')) return false;
   if (url.pathname === window.location.pathname && url.search === window.location.search) return false;
   return true;

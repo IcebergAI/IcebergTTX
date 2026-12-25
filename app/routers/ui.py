@@ -215,6 +215,13 @@ def exercise_new(request: Request, user: FacilitatorUser):
     )
 
 
+@router.get("/exercises/{exercise_id}/prepare", response_class=HTMLResponse)
+def exercise_prepare(exercise_id: int, request: Request, user: FacilitatorUser):
+    return templates.TemplateResponse(
+        request, "exercises/prepare.html", {"user": user, "exercise_id": exercise_id}
+    )
+
+
 @router.get("/exercises/{exercise_id}/facilitate", response_class=HTMLResponse)
 def exercise_facilitate(exercise_id: int, request: Request, user: FacilitatorUser):
     return templates.TemplateResponse(

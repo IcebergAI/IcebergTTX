@@ -57,6 +57,11 @@
     </div>
   </div>
 
+  <div x-cloak x-show="transitionError" role="alert" class="text-sm px-4 py-2 text-red-700 break-words">
+    <span x-text="transitionError"></span>
+    <a x-show="exState === 'draft'" href="/exercises/{{ exercise_id }}/prepare" class="underline">Review preparation</a>
+  </div>
+
   <!-- Mobile console navigation. Desktop keeps the full split-pane workspace. -->
   <div class="fac-console__mobile-nav"
        role="tablist"
@@ -465,6 +470,9 @@
           <div class="fac-console__ops-label" style="margin-bottom: 0;">Participants</div>
           <span class="mono text-[11px] text-faint" x-text="members.length + ' enrolled'"></span>
         </div>
+
+        <a x-show="exState === 'draft'" href="/exercises/{{ exercise_id }}/prepare"
+           class="btn btn-ghost mb-3 px-3 text-[13px]">Prepare exercise</a>
 
         <ul class="space-y-3 mb-3">
           <template x-for="section in memberSections" :key="section.id || 'unassigned'">
