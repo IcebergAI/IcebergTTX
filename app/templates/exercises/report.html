@@ -56,16 +56,18 @@
       <section class="report-section mt-8" x-show="showSummarySection" x-cloak>
         <div class="section-title mb-3">Executive Summary</div>
 
+        <p role="status" class="no-print text-[13.5px] text-muted mb-2" x-text="draftNotice"></p>
+
         <!-- Editable (a provider is configured + AI is on for this exercise) -->
         <template x-if="available">
           <div>
             <div class="no-print flex items-center justify-between mb-2">
-              <button @click="draftSummary()" :disabled="summaryDrafting"
+              <button @click="draftSummary()" :disabled="summaryDrafting || summarySaving"
                       class="btn h-8 px-3 text-[13px]"
                       x-text="summaryDrafting ? 'Drafting…' : (hasSummary ? 'Redraft with AI' : 'Draft with AI')"></button>
               <div class="flex items-center gap-2">
                 <span x-show="summarySaved" x-cloak class="pill mono bg-st-active">Saved</span>
-                <button @click="saveSummary()" :disabled="summarySaving"
+                <button @click="saveSummary()" :disabled="summarySaving || summaryDrafting"
                         class="btn btn-primary h-8 px-3 text-[13px]"
                         x-text="summarySaving ? 'Saving…' : 'Save'"></button>
               </div>
@@ -79,7 +81,7 @@
         </template>
 
         <!-- Read-only (no provider / AI off, but a summary was drafted earlier) -->
-        <template x-if="!available && hasSummary">
+        <template x-if="!available && (hasSummary || summaryText)">
           <p class="text-[13.5px] whitespace-pre-wrap" x-text="summaryText"></p>
         </template>
       </section>
