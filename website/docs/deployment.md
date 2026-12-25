@@ -184,8 +184,13 @@ Browser WebSocket auth verifies the upgrade's `Origin` against the request `Host
 
 | Endpoint | Purpose | Behaviour |
 |----------|---------|-----------|
-| `GET /api/health` | Kubernetes **liveness** | DB-free, unconditional `200` — a DB outage must not restart pods. |
+| `GET /api/health` | Kubernetes **startup and liveness** | DB-free, unconditional `200` — a DB outage must not restart pods. |
 | `GET /api/health/ready` | Kubernetes **readiness** / compose healthcheck | Runs a short-timeout `SELECT 1`; returns `503` when Postgres is unreachable. |
+
+The app startup probe allows about five minutes for migrations and initialisation
+before Kubernetes restarts the container. Liveness and readiness begin after the
+first successful startup check. If a rehearsed upgrade needs more time, increase
+the startup probe's `failureThreshold` in your overlay and check the rollout deadline.
 
 ## Migrations
 
@@ -193,6 +198,13 @@ Schema is managed by **Alembic**. The app self-migrates on startup (`alembic upg
 head` runs in the async lifespan), behind a Postgres advisory lock — so several replicas
 starting at once migrate one at a time, and the ones that lose the lock find the schema
 already at head and apply nothing.
+
+After acquiring the advisory lock, online Alembic runs default to a five-second
+wait per lock acquisition for the rest of the transaction. An existing nonzero
+Postgres `lock_timeout` takes precedence. A migration can run longer once it has
+its locks. A lock timeout rolls back the upgrade and makes startup fail. Kubernetes
+then retries the container. If contention persists, check for blocking transactions
+and arrange a quieter migration window before retrying.
 
 During a rolling update the previous version serves against the new schema for as long
 as the rollout takes, so **a migration must be forward-compatible across one release**:

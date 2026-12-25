@@ -469,6 +469,15 @@ spec:
             # Writable scratch for a read-only root filesystem.
             - name: tmp
               mountPath: /tmp
+          # Allow five minutes for the migration lock, upgrades and app startup.
+          # Only enable normal liveness and readiness checks once HTTP is serving.
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 8000
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
           readinessProbe:
             # DB-aware readiness (#71): returns 503 when Postgres is unreachable
             # so the pod is pulled from the endpoint set during a DB outage.

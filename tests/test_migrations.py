@@ -94,6 +94,41 @@ async def test_the_chain_applies_to_an_empty_database(empty_database):
     assert "rate_limit_hits" in tables
 
 
+@pytest.mark.parametrize(("configured", "expected"), [("0", "5s"), ("2s", "2s")])
+async def test_migration_lock_budget_starts_after_replica_lock(
+    empty_database, monkeypatch, configured, expected
+):
+    """Observe the migration connection before and after replica serialisation."""
+    from alembic.runtime.migration import MigrationContext
+    from sqlalchemy.engine import Connection
+
+    admin = await asyncpg.connect(_dsn())
+    try:
+        await admin.execute(
+            f"""ALTER DATABASE "{empty_database}" SET lock_timeout = '{configured}'"""
+        )
+    finally:
+        await admin.close()
+
+    observed = []
+    execute = Connection.exec_driver_sql
+    migrate = MigrationContext.run_migrations
+
+    def capture_lock(connection, statement, *args, **kwargs):
+        if "pg_advisory_xact_lock" in statement:
+            observed.append(execute(connection, "SHOW lock_timeout").scalar_one())
+        return execute(connection, statement, *args, **kwargs)
+
+    def capture_migration(context, **kwargs):
+        observed.append(context.connection.exec_driver_sql("SHOW lock_timeout").scalar_one())
+        return migrate(context, **kwargs)
+
+    monkeypatch.setattr(Connection, "exec_driver_sql", capture_lock)
+    monkeypatch.setattr(MigrationContext, "run_migrations", capture_migration)
+    await asyncio.to_thread(_run_alembic, "upgrade", empty_database)
+    assert observed == [configured, expected]
+
+
 async def test_the_migrated_schema_matches_the_models(empty_database):
     """``alembic check`` is the only drift detector this project has, since the test
     suite builds its schema from the models rather than from migrations.

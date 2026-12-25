@@ -67,6 +67,17 @@ def test_postgres_creates_pgdata_below_the_fs_group_owned_volume() -> None:
     assert mounts["postgres-data"]["mountPath"] == "/var/lib/postgresql"
 
 
+def test_app_startup_probe_allows_time_for_migrations() -> None:
+    deployment = _documents("k8s/base/app/deployment.yaml")[0]
+    containers = deployment["spec"]["template"]["spec"]["containers"]
+    app = next(container for container in containers if container["name"] == "app")
+    startup = app["startupProbe"]
+    assert startup["httpGet"] == {"path": "/api/health", "port": 8000}
+    assert startup["periodSeconds"] * startup["failureThreshold"] >= 300
+    assert app["livenessProbe"]["httpGet"] == startup["httpGet"]
+    assert app["readinessProbe"]["httpGet"] == {"path": "/api/health/ready", "port": 8000}
+
+
 def test_static_init_containers_do_not_preserve_root_owned_metadata() -> None:
     for path in ("k8s/base/app/deployment.yaml", "k8s/base/caddy/deployment.yaml"):
         deployment = _documents(path)[0]
