@@ -100,6 +100,13 @@ async def deliver(session: AsyncSession, exercise_id: int, revision: int) -> Non
     if due is None:
         return
     if now < due:
-        await enqueue(session, plan)
+        # The running job still owns this revision's enqueue key. Its successor
+        # must not be suppressed as a duplicate if the worker clock is behind.
+        await task_queue.defer_job(
+            session,
+            task_queue.TASK_PREPARATION_REMINDER,
+            args={"exercise_id": exercise_id, "revision": revision},
+            scheduled_at=due,
+        )
         return
     await _post(session, exercise_id, exercise.created_by, revision, "reminder")

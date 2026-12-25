@@ -1,10 +1,13 @@
 """Private preparation receipts and replay of durable reminder jobs."""
 
+import json
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import text
 from sqlmodel import select
 
 from app.models.exercise import ExerciseState
@@ -100,25 +103,51 @@ async def test_unavailable_creator_outcome_survives_replay(session, due_plan, fa
     assert (receipt.recipient_id, receipt.outcome) == (facilitator.id, "unavailable")
 
 
-async def test_early_job_requeues_same_revision_until_due(session, due_plan, monkeypatch):
-    queued = AsyncMock(return_value=True)
-    monkeypatch.setattr(task_queue, "defer_job_once", queued)
-    monkeypatch.setattr(task_queue, "now", lambda: NOW - timedelta(microseconds=1))
+async def test_claimed_early_reminder_schedules_one_successor(session, due_plan, monkeypatch):
+    # Use the real enqueue and claim paths inside the fixture's rollback transaction.
     eid = due_plan.exercise_id
-    await notice_service.deliver(session, eid, 2)
-    queued.assert_awaited_once_with(
-        session,
-        task_queue.TASK_PREPARATION_REMINDER,
-        args={"exercise_id": eid, "revision": 2},
-        scheduled_at=NOW,
-        queueing_lock=f"preparation:{eid}:2",
+    queue = f"test_preparation_{eid}"
+    monkeypatch.setattr(task_queue, "defer_job", partial(task_queue.defer_job, queue=queue))
+    monkeypatch.setattr(task_queue, "AsyncSession", lambda *a, **kw: nullcontext(session))
+    conn = await session.connection()
+    worker = await conn.scalar(text("SELECT worker_id FROM procrastinate_register_worker_v1()"))
+    claim = text(
+        "SELECT id FROM procrastinate_fetch_job_v2(ARRAY[CAST(:queue AS varchar)], :worker)"
     )
+    finish = text("SELECT procrastinate_finish_job_v1(:id, 'succeeded', false)")
+    # Postgres can already claim the job, but the worker is just behind its deadline.
+    due = await conn.scalar(text("SELECT now() - interval '1 second'"))
+    due_plan.starts_at = due + timedelta(minutes=15)
+    await session.flush()
+    monkeypatch.setattr(task_queue, "now", lambda: due - timedelta(microseconds=1))
+    await notice_service.enqueue(session, due_plan)
+    first = await conn.scalar(claim, {"queue": queue, "worker": worker})
+    running_key = await conn.scalar(
+        text("SELECT queueing_lock FROM procrastinate_jobs WHERE id = :id AND status = 'doing'"),
+        {"id": first},
+    )
+    assert running_key == f"preparation:{eid}:2"
+    await task_queue.preparation_reminder(exercise_id=eid, revision=2)
     assert await _notices(session, eid) == []
-    monkeypatch.setattr(task_queue, "now", lambda: NOW)
-    await notice_service.deliver(session, eid, 2)
-    queued.assert_awaited_once()
+
+    waiting = text(
+        "SELECT id, task_name, scheduled_at, queueing_lock, args::text AS payload "
+        "FROM procrastinate_jobs WHERE queue_name = :queue AND status = 'todo'"
+    )
+    successor = (await conn.execute(waiting, {"queue": queue})).one()
+    assert successor.task_name == task_queue.TASK_PREPARATION_REMINDER
+    assert successor.scheduled_at == due
+    assert successor.queueing_lock is None
+    args = json.loads(successor.payload)
+    assert args == {"exercise_id": eid, "revision": 2}
+    await conn.execute(finish, {"id": first})
+    monkeypatch.setattr(task_queue, "now", lambda: due)
+    assert await conn.scalar(claim, {"queue": queue, "worker": worker}) == successor.id
+    await task_queue.preparation_reminder(**args)
+    await conn.execute(finish, {"id": successor.id})
+    assert (await conn.execute(waiting, {"queue": queue})).first() is None
     (receipt,) = await _notices(session, eid)
-    assert receipt.outcome == "delivered"
+    assert (receipt.kind, receipt.outcome, receipt.created_at) == ("reminder", "delivered", due)
 
 
 async def test_overdue_reminder_valid_until_slot_ends(session, due_plan, monkeypatch):
@@ -133,6 +162,7 @@ async def test_overdue_reminder_valid_until_slot_ends(session, due_plan, monkeyp
 async def test_ineligible_job_is_ignored(session, due_plan, monkeypatch, reason):
     queued = AsyncMock()
     monkeypatch.setattr(task_queue, "defer_job_once", queued)
+    monkeypatch.setattr(task_queue, "defer_job", queued)
     if reason == "ended":
         end = due_plan.starts_at + timedelta(minutes=due_plan.duration_minutes)
         monkeypatch.setattr(task_queue, "now", lambda: end)
