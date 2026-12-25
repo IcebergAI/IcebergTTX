@@ -70,10 +70,23 @@ document.addEventListener('alpine:init', () => {
     },
 
     async load(current = () => !this.destroyed) {
+      const alreadyRead = new Set(this.comms.filter(c => c.is_read).map(c => c.id));
       const r = await apiFetch(`/exercises/${exerciseId}/communications`);
       if (!r?.ok) return;
       const comms = await r.json();
       if (!current()) return;
+      // A read can commit while the list is in flight. Keep only those new
+      // receipts, never a row or other fields missing from the server snapshot.
+      const receipts = new Map();
+      for (const c of this.comms) {
+        if (c.is_read && c.read_at && !alreadyRead.has(c.id)) receipts.set(c.id, c.read_at);
+      }
+      for (const c of comms) {
+        if (!c.is_read && receipts.has(c.id)) {
+          c.is_read = true;
+          c.read_at = receipts.get(c.id);
+        }
+      }
       this.comms = comms;
       if (this.selected) this.selected = comms.find(c => c.id === this.selected.id) || null;
     },

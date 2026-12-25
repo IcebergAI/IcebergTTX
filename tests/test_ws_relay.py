@@ -96,7 +96,8 @@ def test_a_descriptor_missing_fields_is_skipped():
 # ── The relay ─────────────────────────────────────────────────────────────────
 
 
-async def test_resubscription_only_reconnects_existing_local_sockets(monkeypatch):
+@pytest.mark.parametrize("already_subscribed", [False, True], ids=["initial", "reconnect"])
+async def test_subscription_only_reconnects_existing_local_sockets(monkeypatch, already_subscribed):
     from unittest.mock import AsyncMock
 
     from app.services import pg_listener, ws_manager
@@ -109,12 +110,12 @@ async def test_resubscription_only_reconnects_existing_local_sockets(monkeypatch
     ws_relay.install()
     ws_relay.install()
 
+    if already_subscribed:
+        await listener._run_reconnect_hooks()
+
     first, second, replacement = AsyncMock(), AsyncMock(), AsyncMock()
     await manager.connect(first, 1, 42, "participant", None)
     await manager.connect(second, 2, 43, "observer", None)
-    await listener._run_reconnect_hooks()
-    first.close.assert_not_awaited()
-    second.close.assert_not_awaited()
 
     async def reconnect(*, code):
         assert not manager._rooms

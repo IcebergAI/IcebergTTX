@@ -184,3 +184,77 @@ def test_retries_are_bounded_and_detached_sockets_cannot_publish():
         assert.equal(ws.onclose, null);
         assert.equal(timers.size, 0);
     """)
+
+
+@skipUnless(shutil.which("node"), "Node.js required")
+def test_reconnect_keeps_confirmed_inbox_receipt_and_refreshes_visibility():
+    run_client("""
+        const inbox = pages.commsInbox(7);
+        inbox.$nextTick = () => {};
+        const url = '/exercises/7/communications';
+        const unread = { id: 9, is_read: false, read_at: null };
+        const receipt = { ...unread, is_read: true, read_at: '2026-12-25T01:00:00+00:00' };
+        data[url] = [unread, { id: 8 }];
+        await inbox.init();
+        await inbox.ws.onopen();
+        inbox.ws.onclose({ code: 1006 });
+        inbox.reconnectTimeout();
+
+        let finish;
+        data[url] = new Promise(resolve => { finish = resolve; });
+        const pending = inbox.ws.onopen();
+        data[url + '/9'] = unread;
+        data[url + '/9/read'] = receipt;
+        await inbox.open(unread);
+        assert.deepEqual(inbox.selected, receipt);
+        finish([{ id: 10 }, { ...unread, subject: 'refreshed' }]);
+        await pending;
+        assert.deepEqual(inbox.comms, [{ id: 10 }, { ...receipt, subject: 'refreshed' }]);
+        assert.equal(inbox.selected, inbox.comms[1]);
+
+        data[url] = [{ id: 10 }];
+        await inbox.load();
+        assert.equal(inbox.selected, null);
+        assert.deepEqual(inbox.comms, [{ id: 10 }]);
+        inbox.destroy();
+    """)
+
+
+def test_console_inject_creation_racing_reconnect():
+    run_client("""
+        const page = pages.facilitatorConsole(7);
+        page.$refs = {};
+        const path = '/exercises/7/injects';
+        data[path] = [{ id: 1 }];
+        await page.init();
+        await page.ws.onopen();
+        const reconnect = () => {
+            page.ws.onclose({ code: 1006 });
+            page.reconnectTimeout();
+            return page.ws.onopen();
+        };
+
+        // The POST completes before a stale GET. Still accept other server changes.
+        let finishRead;
+        data[path] = new Promise(resolve => { finishRead = resolve; });
+        const refresh = reconnect();
+        page.newTitle = page.newContent = 'first';
+        data[path] = { id: 3, state: 'pending' };
+        await page.addInject();
+        finishRead([{ id: 2 }]);
+        await refresh;
+        assert.deepEqual(page.injects.map(row => row.id), [2, 3]);
+
+        // The server has already released the new inject before the POST body arrives.
+        let finishPost;
+        data[path] = new Promise(resolve => { finishPost = resolve; });
+        page.newTitle = page.newContent = 'second';
+        const creation = page.addInject();
+        data[path] = [...page.injects, { id: 4, state: 'released' }];
+        await reconnect();
+        finishPost({ id: 4, state: 'pending' });
+        await creation;
+        assert.deepEqual(page.injects.map(row => row.id), [2, 3, 4]);
+        assert.equal(page.injectById(4).state, 'released');
+        page.destroy();
+    """)

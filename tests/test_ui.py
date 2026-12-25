@@ -535,8 +535,9 @@ def test_console_schedule_freeze_and_runtime_retry(page: Page):
     runtime.get_by_role("button", name=clock).click()
     minutes = runtime.get_by_role("spinbutton")
     minutes.fill("45")
+    schedule_url = _api_url(f"{path}/injects/{created.json()['id']}/schedule")
     page.route(
-        "**/injects/*/schedule",
+        schedule_url,
         lambda route: route.fulfill(status=409, json={"detail": "Schedule conflict"}),
         times=1,
     )
@@ -544,11 +545,18 @@ def test_console_schedule_freeze_and_runtime_retry(page: Page):
     save.click()
     expect(runtime.get_by_role("alert")).to_contain_text("Schedule conflict")
     expect(minutes).to_have_value("45")
-    save.click()
+    expect(minutes).to_be_editable()
+    with page.expect_response(schedule_url) as retry:
+        save.click()
+    assert retry.value.ok
+    assert retry.value.json()["release_offset_minutes"] == 45
     clear = runtime.get_by_role("button", name="Clear")
     expect(clear).to_be_visible()
     expect(runtime.get_by_role("alert")).to_be_hidden()
-    clear.click()
+    with page.expect_response(schedule_url) as cleared:
+        clear.click()
+    assert cleared.value.ok
+    assert cleared.value.json()["release_offset_minutes"] is None
     expect(clear).to_be_hidden()
 
 

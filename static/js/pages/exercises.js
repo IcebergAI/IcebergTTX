@@ -695,6 +695,7 @@ document.addEventListener('alpine:init', () => {
     },
 
     async load(current = () => !this.destroyed) {
+      const initialIds = new Set(this.injects.map(row => row.id));
       const [er, mr, ir, rr, cr, sir, ur, pr] = await Promise.all([
         snapshot(`/exercises/${exerciseId}`),
         snapshot(`/exercises/${exerciseId}/members`),
@@ -708,7 +709,14 @@ document.addEventListener('alpine:init', () => {
       if (!current()) return;
       if (er.data) this.exercise = er.data;
       if (mr.data) this.members = mr.data;
-      if (ir.data) this.injects = ir.data;
+      if (ir.data) {
+        // Creation sends no socket frame. Preserve only additions made during this read.
+        const rows = new Map(ir.data.map(row => [row.id, row]));
+        for (const row of this.injects) {
+          if (!initialIds.has(row.id) && !rows.has(row.id)) rows.set(row.id, row);
+        }
+        this.injects = [...rows.values()];
+      }
       if (rr.data) {
         this.responses = rr.data.map(r => ({
           ...r,
@@ -838,6 +846,13 @@ document.addEventListener('alpine:init', () => {
       if (inj) await this.releaseInject(inj);
     },
 
+    upsertCreatedInject(row) {
+      // A reconnect or release frame may already have supplied newer state.
+      const idx = this.injects.findIndex(i => i.id === row.id);
+      if (idx === -1) this.injects.push(row);
+      else this.injects[idx] = { ...row, ...this.injects[idx] };
+    },
+
     async addInject() {
       if (!this.newTitle || !this.newContent) return;
       const payload = new FormData();
@@ -851,7 +866,7 @@ document.addEventListener('alpine:init', () => {
         body: payload,
       });
       if (r && r.ok) {
-        this.injects.push(await r.json());
+        this.upsertCreatedInject(await r.json());
         this.newTitle = ''; this.newContent = ''; this.newGroup = ''; this.newAttachment = null;
         if (this.$refs.injectAttachment) this.$refs.injectAttachment.value = '';
       }
@@ -904,8 +919,7 @@ document.addEventListener('alpine:init', () => {
     async approveSuggestion(s) {
       const r = await apiFetch(`/exercises/${exerciseId}/suggested-injects/${s.id}/approve`, { method: 'POST' });
       if (r && r.ok) {
-        const newInject = await r.json();
-        this.injects.push(newInject);
+        this.upsertCreatedInject(await r.json());
         const idx = this.suggestedInjects.findIndex(x => x.id === s.id);
         if (idx !== -1) this.suggestedInjects[idx] = { ...s, status: 'approved' };
       }
