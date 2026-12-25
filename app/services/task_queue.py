@@ -308,10 +308,10 @@ async def assess_response(*, response_id: int, inject_id: int, exercise_id: int)
 
 
 @queue_app.task(name=TASK_GENERATE_SUMMARY)
-async def generate_summary(*, exercise_id: int) -> None:
+async def generate_summary(*, exercise_id: int, requested_revision: str | None = None) -> None:
     from app.services.llm_service import run_summary_pipeline
 
-    await run_summary_pipeline(exercise_id)
+    await run_summary_pipeline(exercise_id, requested_revision=requested_revision)
 
 
 # ── Periodic maintenance ──────────────────────────────────────────────────────

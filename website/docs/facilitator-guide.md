@@ -186,6 +186,10 @@ The **Report** page (`/exercises/{id}/report`) assembles a shareable after-actio
 - **Decision summary** — released injects in order, with responses and assessments
 - **Communications log** and the **debrief** (scenario prompts + your notes)
 
+**Redraft with AI** asks for confirmation before replacing saved edits. If you save
+another edit while a request waits or runs, that edit takes precedence. A provider
+may still charge for work already started.
+
 Use **Print / PDF** to hand it out, or download the Markdown via **`/report.md`**.
 
 ![The generated after-action report](assets/report.png){ .shot }

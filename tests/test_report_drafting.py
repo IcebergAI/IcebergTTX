@@ -25,6 +25,10 @@ def test_report_drafting_recovers_without_resubmission():
         global.readJson = async r => r?.ok ? r.json() : null;
         global.apiFetch = async (url, opts = {}) => {
             if (opts.method === 'POST') { posts++; return postResult; }
+            if (opts.method === 'PATCH') {
+                const saved = { ...state.summary, ...JSON.parse(opts.body), edited: true };
+                return { ok: true, json: async () => saved };
+            }
             if (url.endsWith('/summary')) {
                 checks++;
                 return { ok: true, json: async () => state };
@@ -96,7 +100,29 @@ def test_report_drafting_recovers_without_resubmission():
             postResult = { ok: true };
             const other = makeReport(2);
             await other.init();
+            other.summaryText = 'Facilitator revision';
+            await other.saveSummary();
+            socket.onMessage({
+                type: 'summary_ready', payload: { ...state.summary, edited: false },
+            });
+            assert.equal(other.summary.edited, true);
+            assert.equal(other.summaryText, 'Facilitator revision');
+
+            const requests = posts;
+            const prompts = [];
+            global.confirm = message => { prompts.push(message); return prompts.length > 1; };
             await other.draftSummary();
+            assert.equal(posts, requests, 'cancelling a redraft sends no request');
+            assert.equal(other.draftTimeout, null);
+            assert.match(prompts[0], /replace your saved edits/);
+            await other.draftSummary();
+            await timers.get(other.draftTimeout)();  // Status still returns the unedited draft.
+            assert.equal(other.summaryText, 'Facilitator revision');
+            await other.draftSummary();
+            assert.equal(prompts.length, 3, 'one combined confirmation per attempt');
+            assert.match(prompts[2], /still be running/);
+            assert.match(prompts[2], /replace your saved edits/);
+            assert.equal(posts, requests + 2);
             other.destroy();
             assert.equal(timers.size, 0);
         })().catch(err => { console.error(err); process.exitCode = 1; });

@@ -4,6 +4,7 @@ import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import text
 from sqlmodel import select
@@ -348,6 +349,96 @@ async def test_generate_and_edit_executive_summary(
     assert patched.status_code == 200
     assert patched.json()["edited"] is True
     assert patched.json()["summary_text"] == "Revised executive summary."
+
+
+@pytest.mark.parametrize("edit_at", ["queued", "provider"])
+async def test_summary_redraft_preserves_newer_facilitator_edit(
+    client: AsyncClient,
+    facilitator_token: str,
+    session: AsyncSession,
+    active_exercise,
+    edit_at: str,
+):
+    from app.models.report_summary import ExecutiveSummary
+    from app.services.llm_service import _run_summary_pipeline
+
+    active_exercise.llm_enabled = True
+    original = ExecutiveSummary(
+        exercise_id=active_exercise.id,
+        summary_text="First facilitator revision",
+        llm_model="test:original",
+        edited=True,
+    )
+    session.add(original)
+    await session.commit()
+    generated_at = original.generated_at
+    url = f"/api/exercises/{active_exercise.id}/report/summary"
+    headers = _bearer(facilitator_token)
+
+    async def enqueue():
+        with (
+            patch("app.routers.exercises.active_provider", return_value=_fake_provider("")),
+            patch("app.services.task_queue.defer_job_once", return_value=True) as defer,
+        ):
+            response = await client.post(url, headers=headers)
+        assert response.status_code == 202
+        assert response.json()["status"] == "accepted"
+        defer.assert_awaited_once()
+        payload = json.dumps(defer.await_args.kwargs["args"])
+        assert original.summary_text not in payload
+        return json.loads(payload)
+
+    async def save_edit():
+        response = await client.patch(
+            url, headers=headers, json={"summary_text": "Second facilitator revision"}
+        )
+        assert response.status_code == 200
+        assert response.json()["edited"] is True
+
+    async def run(args, provider):
+        worker = AsyncSession(
+            await session.connection(),
+            expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
+        )
+        with (
+            patch("app.services.llm_service.active_provider", return_value=provider),
+            patch("app.services.llm_service.AsyncSession", return_value=worker),
+        ):
+            await _run_summary_pipeline(**args)
+        # Read the worker's writes, not the API session's cached copy.
+        await session.refresh(original)
+
+    async def edit_during_completion(*args, **kwargs):
+        await save_edit()
+        return "Stale AI draft"
+
+    queued = await enqueue()
+    stale = _fake_provider("Stale AI draft")
+    if edit_at == "queued":
+        await save_edit()
+    else:
+        stale.complete.side_effect = edit_during_completion
+    await run(queued, stale)
+    assert stale.complete.await_count == (0 if edit_at == "queued" else 1)
+    assert original.summary_text == "Second facilitator revision"
+    assert original.edited is True
+    assert original.generated_at == generated_at
+    assert original.llm_model == "test:original"
+
+    # A legacy job has no record of which edit it was meant to replace.
+    legacy = _fake_provider("Unversioned job")
+    await run({"exercise_id": active_exercise.id}, legacy)
+    legacy.complete.assert_not_awaited()
+    assert original.summary_text == "Second facilitator revision"
+
+    # An explicit redraft requested after that edit may replace it.
+    fresh = _fake_provider("Requested AI redraft")
+    await run(await enqueue(), fresh)
+    fresh.complete.assert_awaited_once()
+    assert original.summary_text == "Requested AI redraft"
+    assert original.edited is False
+    assert original.llm_model == "test:model"
 
 
 async def test_concurrent_summary_generation_first_draft_wins(
