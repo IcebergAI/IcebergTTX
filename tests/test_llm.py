@@ -445,7 +445,10 @@ async def test_get_assessment_returns_data(
     active_exercise.llm_enabled = True
     session.add(active_exercise)
     await session.commit()
-    with patch("app.routers.responses.queue_llm_pipeline") as queue:
+    with (
+        patch("app.services.llm_service.active_provider", return_value=None),
+        patch("app.routers.responses.queue_llm_pipeline") as queue,
+    ):
         duplicate = await client.post(
             f"/api/exercises/{active_exercise.id}/responses/{resp_data['id']}/assess",
             headers={"Authorization": f"Bearer {facilitator_token}"},
@@ -453,6 +456,90 @@ async def test_get_assessment_returns_data(
     assert duplicate.status_code == 202
     assert duplicate.json() == {"detail": "Assessment already exists"}
     queue.assert_not_called()
+
+
+@pytest.mark.parametrize("free_text", [True, False])
+async def test_manual_assessment_retries_only_missing_suggestion(
+    client: AsyncClient,
+    facilitator_token: str,
+    participant_token: str,
+    active_exercise: Exercise,
+    session: AsyncSession,
+    monkeypatch,
+    free_text: bool,
+):
+    from app.models.assessment import ResponseAssessment
+    from app.models.response import Response
+    from app.models.suggested_inject import SuggestedInject
+    from app.services import llm_service, scenario_service
+
+    exercise_id = active_exercise.id
+    inject_id = await _first_released_inject_id(client, facilitator_token, exercise_id)
+    response_id = (await _submit(client, participant_token, exercise_id, inject_id)).json()["id"]
+    active_exercise.llm_enabled = True
+    await session.commit()
+    if not free_text:
+        definition = await scenario_service.definition_for_exercise(session, exercise_id)
+        definition.injects[0].free_text_response = False
+        monkeypatch.setattr(
+            scenario_service, "definition_for_exercise", AsyncMock(return_value=definition)
+        )
+
+    path = f"/api/exercises/{exercise_id}"
+    url = f"{path}/responses/{response_id}/assess"
+    headers = {"Authorization": f"Bearer {facilitator_token}"}
+    args = (response_id, inject_id, exercise_id)
+    provider = _fake_provider(_assessment_json(), TimeoutError(), _suggestion_json())
+    monkeypatch.setattr(llm_service, "active_provider", lambda: provider)
+    connection = await session.connection()
+    monkeypatch.setattr(
+        llm_service,
+        "AsyncSession",
+        lambda *args, **kwargs: AsyncSession(
+            connection, expire_on_commit=False, join_transaction_mode="create_savepoint"
+        ),
+    )
+    assessments = select(ResponseAssessment).where(ResponseAssessment.response_id == response_id)
+    suggestions = select(SuggestedInject).where(
+        SuggestedInject.triggered_by_response_id == response_id
+    )
+    with patch("app.routers.responses.queue_llm_pipeline", return_value=True) as queue:
+        if free_text:
+            with pytest.raises(TimeoutError):
+                await llm_service._run_llm_pipeline(*args)
+        else:
+            await llm_service._run_llm_pipeline(*args)
+
+        assessment = (await session.exec(assessments)).one()
+        response = await session.get(Response, response_id)
+        assert response.assessment_id == assessment.id
+        # A legacy row may have the assessment without its reverse pointer.
+        response.assessment_id = None
+        await session.commit()
+        if free_text:
+            retry = await client.post(url, headers=headers)
+            assert retry.status_code == 202
+            assert retry.json() == {"detail": "Assessment queued"}
+            queue.assert_awaited_once_with(ANY, *args)
+            queue.reset_mock()
+            await llm_service._run_llm_pipeline(*args)
+            suggestion = (await session.exec(suggestions)).one()
+            assert suggestion.target_teams == ["it_ops"]
+            rejected = await client.post(
+                f"{path}/suggested-injects/{suggestion.id}/reject", headers=headers
+            )
+            assert rejected.json()["status"] == "rejected"
+
+        done = await client.post(url, headers=headers)
+        assert done.status_code == 202
+        assert done.json() == {"detail": "Assessment already exists"}
+        queue.assert_not_awaited()
+        assert response.assessment_id == assessment.id
+        await llm_service._run_llm_pipeline(*args)
+    assert provider.complete.await_count == (3 if free_text else 1)
+    assert (await session.exec(assessments)).one().id == assessment.id
+    saved = (await session.exec(suggestions)).all()
+    assert [s.status for s in saved] == (["rejected"] if free_text else [])
 
 
 # ── Suggested injects CRUD ────────────────────────────────────────────────────
@@ -723,17 +810,22 @@ async def test_run_llm_pipeline_broadcasts_to_facilitator(
     async def _fake_send(exercise_id, message):
         broadcast_calls.append(message)
 
-    # run_llm_pipeline opens its own AsyncSession(engine). Patch the engine it
-    # imports with this test's AsyncConnection so its session shares the same
-    # open transaction and can see the uncommitted rows above.
-    test_engine = await session.connection()
+    # Track the worker session itself. The fixture's outer transaction stays open.
+    worker = AsyncSession(
+        await session.connection(), expire_on_commit=False, join_transaction_mode="create_savepoint"
+    )
+    transactions = []
+    replies = iter([_assessment_json(), _suggestion_json()])
 
+    async def complete(*args, **kwargs):
+        transactions.append(worker.in_transaction())
+        return next(replies)
+
+    provider = _fake_provider()
+    provider.complete.side_effect = complete
     with (
-        _patch(
-            "app.services.llm_service.active_provider",
-            return_value=_fake_provider(_assessment_json(), _suggestion_json()),
-        ),
-        _patch("app.services.llm_service.engine", test_engine),
+        _patch("app.services.llm_service.active_provider", return_value=provider),
+        _patch("app.services.llm_service.AsyncSession", return_value=worker),
         # Patch the projector's `manager`, not ws_manager's module attribute (#212).
         # llm_service used to import `manager` lazily *inside* the function, so patching
         # the module attribute was re-resolved at call time. The frames now terminate in
@@ -744,6 +836,7 @@ async def test_run_llm_pipeline_broadcasts_to_facilitator(
         mock_manager.send_to_facilitators = AsyncMock(side_effect=_fake_send)
         await run_llm_pipeline(response.id, inject.id, active_exercise.id)
 
+    assert transactions == [False, False]
     types = [c["type"] for c in broadcast_calls]
     assert "assessment_ready" in types
     assert "inject_suggested" in types

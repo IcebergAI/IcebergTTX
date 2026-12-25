@@ -136,6 +136,11 @@ assistance enabled, the model adds a **decision-quality** rating (good / adequat
 and a short assessment, and can propose an **ad-hoc follow-up inject** you approve or
 dismiss from the right pane. The **Flagged** filter surfaces responses the AI rated poor.
 
+Long responses and reports may be excerpted for the model. The exercise keeps the full
+responses. Check suggestions against the original evidence before approving them.
+A saved assessment can survive a failed suggestion. The owner can use the
+[assessment endpoint](deployment.md#ai-jobs-and-exercise-timing) to retry the missing step.
+
 ### 7. Simulate communications
 
 The **Communications** inbox is a two-pane inbox/outbox for regulator, press, and

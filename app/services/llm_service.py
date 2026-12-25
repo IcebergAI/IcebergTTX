@@ -1,5 +1,7 @@
+import asyncio
 import json
 import logging
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -18,6 +20,7 @@ from app.services.domain_events import (
     dispatch,
     record,
 )
+from app.services.llm.base import COMPLETION_TIMEOUT_SECONDS
 from app.services.llm.service import active_provider
 from app.services.team_service import validate_team_ids
 
@@ -66,32 +69,70 @@ _SUMMARY_SYSTEM = (
 )
 
 
+# Character budgets apply only to provider copies. Both prompt families leave
+# room within 32,000 characters for the system message, headings and instructions.
+_OMITTED = " … [omitted] … "
+
+
+def _excerpt(text: str, limit: int) -> str:
+    """Keep the initial rationale and final decision in long answers."""
+    if len(text) <= limit:
+        return text
+    available = limit - len(_OMITTED)
+    head = available // 2
+    return text[:head] + _OMITTED + text[-(available - head):]
+
+
+def _bounded_join(rows: Iterable[str], limit: int, separator: str = "\n") -> str:
+    """Stop consuming rows once this section is full."""
+    parts: list[str] = []
+    remaining = limit
+    for row in rows:
+        size = len(row) + (len(separator) if parts else 0)
+        if size > remaining:
+            if remaining > len(_OMITTED) + len(separator):
+                parts.append(row[:remaining - len(_OMITTED) - len(separator)])
+            return separator.join(parts)[:limit - len(_OMITTED)] + _OMITTED
+        parts.append(row)
+        remaining -= size
+    return separator.join(parts)
+
+
 def _scenario_summary(definition) -> str:
-    teams = json.dumps(
-        [{"id": team.id, "label": team.label} for team in definition.participant_teams],
-        ensure_ascii=False,
-    )
+    # Keep the team catalogue valid JSON and never invent a shortened team ID.
+    teams: list[str] = []
+    remaining = 2_000
+    omitted = ""
+    for team in definition.participant_teams:
+        entry = json.dumps({"id": team.id, "label": team.label}, ensure_ascii=False)
+        if len(entry) > remaining:
+            omitted = "\nAdditional participant teams omitted."
+            break
+        teams.append(entry)
+        remaining -= len(entry) + 2
     return (
-        f"Scenario: {definition.title}\n"
-        f"{definition.description or ''}\n"
-        f"Participant teams: {teams}"
+        f"Scenario: {_excerpt(definition.title, 500)}\n"
+        f"{_excerpt(definition.description or '', 2_500)}\n"
+        f"Participant teams: [{', '.join(teams)}]{omitted}"
     )
 
 
 def _inject_summary(inject, node) -> str:
-    lines = [f"Inject: {inject.title}", inject.content]
+    lines = [f"Inject: {_excerpt(inject.title, 500)}", _excerpt(inject.content, 4_500)]
     if node and node.options:
-        lines.append("Options: " + "; ".join(f"{o.id}={o.label}" for o in node.options))
+        options = (f"{o.id}={o.label}" for o in node.options)
+        lines.append("Options: " + _bounded_join(options, 2_000, "; "))
     if node and node.expected_actions:
-        lines.append("Expected actions: " + "; ".join(node.expected_actions))
+        lines.append("Expected actions: " + _bounded_join(node.expected_actions, 1_000, "; "))
     return "\n".join(lines)
 
 
 async def _call(provider, system: str, cached_context: str, user_prompt: str) -> str:
-    """Delegate one completion to the active provider (provider-agnostic)."""
-    return await provider.complete(
-        system, cached_context, user_prompt, llm_settings_service.get_config().llm_max_tokens
-    )
+    """Bound the entire completion, including connection setup and response reads."""
+    async with asyncio.timeout(COMPLETION_TIMEOUT_SECONDS):
+        return await provider.complete(
+            system, cached_context, user_prompt, llm_settings_service.get_config().llm_max_tokens
+        )
 
 
 def _build_context(inject, definition, response) -> tuple[str, str]:
@@ -100,7 +141,8 @@ def _build_context(inject, definition, response) -> tuple[str, str]:
     node = next((n for n in definition.injects if n.id == inject.scenario_node_id), None)
     cached = _scenario_summary(definition) + "\n\n" + _inject_summary(inject, node)
     selected_line = (
-        f"\nSelected option: {response.selected_option}" if response.selected_option else ""
+        f"\nSelected option: {_excerpt(response.selected_option, 1_000)}"
+        if response.selected_option else ""
     )
     return cached, selected_line
 
@@ -123,38 +165,89 @@ def _validated_suggested_target_teams(value: object, definition) -> list[str] | 
     return validate_team_ids(value, definition, field="LLM target_teams")
 
 
-async def _assess_response_result(session, response, inject, definition):
+async def _existing_assessment(session, response, *, repair=False):
+    """The unique response_id is authoritative even if a legacy pointer is missing."""
+    from app.models.assessment import ResponseAssessment
+
+    existing = (
+        await session.exec(
+            select(ResponseAssessment).where(ResponseAssessment.response_id == response.id)
+        )
+    ).one_or_none()
+    if repair and existing is not None and response.assessment_id != existing.id:
+        response.assessment_id = existing.id
+        await session.commit()
+    return existing
+
+
+async def _existing_suggestion(session, response_id):
+    from app.models.suggested_inject import SuggestedInject
+
+    # A facilitator's rejection or approval is final too.
+    return (
+        await session.exec(
+            select(SuggestedInject).where(SuggestedInject.triggered_by_response_id == response_id)
+        )
+    ).one_or_none()
+
+
+def _needs_suggestion(definition, inject) -> bool:
+    from app.services.scenario_service import get_inject_node
+
+    if not definition or not inject.scenario_node_id:
+        return False
+    node = get_inject_node(definition, inject.scenario_node_id)
+    return bool(node and node.free_text_response)
+
+
+async def assessment_pipeline_complete(session: AsyncSession, response) -> bool:
+    """Manual retries should enqueue only unfinished work for the launched scenario."""
+    from app.models.inject import Inject
+    from app.services.scenario_service import definition_for_exercise
+
+    if await _existing_assessment(session, response, repair=True) is None:
+        return False
+    if await _existing_suggestion(session, response.id) is not None or active_provider() is None:
+        return True
+    inject = await session.get(Inject, response.inject_id)
+    if not inject or inject.exercise_id != response.exercise_id or not inject.scenario_node_id:
+        return True
+    definition = await definition_for_exercise(session, response.exercise_id)
+    return not _needs_suggestion(definition, inject)
+
+
+async def _assess_response_result(session, response, inject, definition, *, worker_owned=False):
     """Return the assessment plus whether this invocation created it."""
+    existing = await _existing_assessment(session, response, repair=worker_owned)
+    if existing is not None:
+        return existing, False
+    return await _create_assessment(
+        session, response, inject, definition, worker_owned=worker_owned
+    )
+
+
+async def _create_assessment(session, response, inject, definition, *, worker_owned):
     from app.models.assessment import ResponseAssessment
 
     response_id = response.id
     assert response_id is not None
-    if response.assessment_id is not None:
-        existing = await session.get(ResponseAssessment, response.assessment_id)
-        if existing is not None:
-            return existing, False
-
-    existing = (
-        await session.exec(
-            select(ResponseAssessment).where(ResponseAssessment.response_id == response_id)
-        )
-    ).one_or_none()
-    if existing is not None:
-        return existing, False
-
     provider = active_provider()
     if provider is None:
         return None, False
 
     cached, selected_line = _build_context(inject, definition, response)
     user_prompt = (
-        f"Participant response:\n{response.content}{selected_line}\n\n"
+        f"Participant response:\n{_excerpt(response.content, 15_000)}{selected_line}\n\n"
         "Assess this response. Reply as JSON with keys: "
         "\"assessment_text\" (2-3 sentence narrative), "
         "\"decision_quality\" (\"good\", \"adequate\", or \"poor\"), "
         "\"recommended_branch_option_id\" (option id string or null)."
     )
 
+    # Only the dedicated worker owns this read transaction. Its session uses
+    # expire_on_commit=False, so the loaded inputs remain available for the write.
+    if worker_owned:
+        await session.commit()
     text = await _call(provider, _ASSESSMENT_SYSTEM, cached, user_prompt)
     data = _parse_json(text, {
         "assessment_text": text,
@@ -229,19 +322,15 @@ async def assess_response(session, response, inject, definition):
     return assessment
 
 
-async def _suggest_inject_result(session, response, inject, exercise, definition):
+async def _suggest_inject_result(
+    session, response, inject, exercise, definition, *, worker_owned=False
+):
     """Return the suggestion plus whether this invocation created it."""
     from app.models.suggested_inject import SuggestedInject
 
     response_id = response.id
     assert response_id is not None
-    existing = (
-        await session.exec(
-            select(SuggestedInject).where(
-                SuggestedInject.triggered_by_response_id == response_id
-            )
-        )
-    ).first()
+    existing = await _existing_suggestion(session, response_id)
     if existing is not None:
         return existing, False
 
@@ -251,7 +340,7 @@ async def _suggest_inject_result(session, response, inject, exercise, definition
 
     cached, selected_line = _build_context(inject, definition, response)
     user_prompt = (
-        f"Participant response:\n{response.content}{selected_line}\n\n"
+        f"Participant response:\n{_excerpt(response.content, 15_000)}{selected_line}\n\n"
         "Suggest a follow-up inject. Reply as JSON with keys: "
         "\"title\" (short string), "
         "\"content\" (inject body text), "
@@ -260,6 +349,9 @@ async def _suggest_inject_result(session, response, inject, exercise, definition
         'use null.'
     )
 
+    # Assessment dispatch and the suggestion lookup opened a new read transaction.
+    if worker_owned:
+        await session.commit()
     text = await _call(provider, _SUGGESTION_SYSTEM, cached, user_prompt)
     data = _parse_json(text, {"title": "Follow-up inject", "content": text, "target_teams": None})
     try:
@@ -291,13 +383,7 @@ async def _suggest_inject_result(session, response, inject, exercise, definition
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        existing = (
-            await session.exec(
-                select(SuggestedInject).where(
-                    SuggestedInject.triggered_by_response_id == response_id
-                )
-            )
-        ).one_or_none()
+        existing = await _existing_suggestion(session, response_id)
         if existing is not None:
             return existing, False
         raise
@@ -320,9 +406,11 @@ async def suggest_inject(session, response, inject, exercise, definition):
 async def run_llm_pipeline(response_id: int, inject_id: int, exercise_id: int) -> None:
     """Background task: assess response and optionally suggest a follow-up inject."""
     try:
-        await _run_llm_pipeline(response_id, inject_id, exercise_id)
+        return await _run_llm_pipeline(response_id, inject_id, exercise_id)
     except Exception:
-        logger.exception("LLM pipeline failed for response %d", response_id)
+        failure = RuntimeError("LLM assessment pipeline failed")
+    # Raise outside the handler so the queue cannot log the original exception chain.
+    raise failure
 
 
 async def queue_llm_pipeline(
@@ -330,10 +418,8 @@ async def queue_llm_pipeline(
 ) -> bool:
     """Queue one assessment per response; return whether a job was created.
 
-    De-duplication is a queueing lock rather than a process-local set (#213): an
-    automatic trigger on one replica and a facilitator's manual re-trigger on another
-    would otherwise each buy a provider call. The persisted-assessment check inside the
-    pipeline remains the backstop for a job that runs after one already succeeded.
+    One key covers pending and running work across replicas (#213). A manual
+    retry after failure reuses any assessment or suggestion already saved.
     """
     from app.services import task_queue
 
@@ -350,9 +436,6 @@ async def queue_llm_pipeline(
 
 
 async def _run_llm_pipeline(response_id: int, inject_id: int, exercise_id: int) -> None:
-    from sqlmodel.ext.asyncio.session import AsyncSession
-
-    from app.models.assessment import ResponseAssessment
     from app.models.exercise import Exercise
     from app.models.inject import Inject
     from app.models.response import Response
@@ -377,21 +460,9 @@ async def _run_llm_pipeline(response_id: int, inject_id: int, exercise_id: int) 
         ):
             return
 
-        # A completed assessment makes retries idempotent. Also repair the legacy
-        # two-commit failure mode where the assessment row exists but Response was
-        # never updated to point at it.
-        existing = (
-            await session.exec(
-                select(ResponseAssessment).where(ResponseAssessment.response_id == response_id)
-            )
-        ).first()
-        if existing is not None:
-            if response.assessment_id != existing.id:
-                response.assessment_id = existing.id
-                session.add(response)
-                await session.commit()
-            return
-
+        # These stages commit independently. A retry can reuse the assessment
+        # and still owe a suggestion after a failed second provider call.
+        assessment = await _existing_assessment(session, response, repair=True)
         if active_provider() is None:
             logger.info("LLM pipeline skipped: no AI provider configured (LLM_PROVIDER)")
             return
@@ -400,43 +471,51 @@ async def _run_llm_pipeline(response_id: int, inject_id: int, exercise_id: int) 
         if definition is None:
             return
 
-        assessment, assessment_created = await _assess_response_result(
-            session, response, inject, definition
-        )
-
-
-        node = next((n for n in definition.injects if n.id == inject.scenario_node_id), None)
-        if node and node.free_text_response:
-            suggested, suggested_created = await _suggest_inject_result(
-                session, response, inject, exercise, definition
+        if assessment is None:
+            _, created = await _create_assessment(
+                session, response, inject, definition, worker_owned=True
+            )
+            if not created:
+                # A concurrent winner owns the suggestion. Rollback expired our inputs.
+                return
+        if _needs_suggestion(definition, inject):
+            await _suggest_inject_result(
+                session, response, inject, exercise, definition, worker_owned=True
             )
 
 
 def _build_summary_context(report: dict) -> tuple[str, str]:
     """Cacheable scenario block + the per-run decision/comms/debrief prompt."""
     sc = report["scenario"]
-    teams = ", ".join(t["label"] for t in report["teams"]) or "All participants"
-    cached = f"Scenario: {sc['title']}\n{sc['description'] or ''}\nParticipant teams: {teams}"
+    teams = _bounded_join((t["label"] for t in report["teams"]), 2_000, ", ")
+    cached = (
+        f"Scenario: {_excerpt(sc['title'], 500)}\n{_excerpt(sc['description'] or '', 2_500)}\n"
+        f"Participant teams: {teams or 'All participants'}"
+    )
 
-    decisions: list[str] = []
-    for inj in report["injects"]:
-        decisions.append(f"Inject '{inj['title']}':")
-        for r in inj["responses"]:
-            q = f" [{r['decision_quality']}]" if r["decision_quality"] else ""
-            decisions.append(f"- {r['author']}{q}: {r['content']}")
-    comms = [f"- [{c['direction']}] {c['subject']}" for c in report["communications"]]
-    debrief = report["debrief"]["debrief_notes"] or "None"
+    def decision_lines() -> Iterable[str]:
+        for inj in report["injects"]:
+            yield f"Inject '{_excerpt(inj['title'], 500)}':"
+            for r in inj["responses"]:
+                q = f" [{r['decision_quality']}]" if r["decision_quality"] else ""
+                yield f"- {_excerpt(r['author'], 300)}{q}: {_excerpt(r['content'], 2_000)}"
 
+    decisions = _bounded_join(decision_lines(), 15_000)
+    comms = _bounded_join(
+        (f"- [{c['direction']}] {_excerpt(c['subject'], 500)}" for c in report["communications"]),
+        4_000,
+    )
+    debrief = _excerpt(report["debrief"]["debrief_notes"] or "None", 5_000)
     user_prompt = (
         "Write the executive summary for this exercise.\n\n"
-        "Decisions:\n" + ("\n".join(decisions) or "None recorded") + "\n\n"
-        "Communications:\n" + ("\n".join(comms) or "None") + "\n\n"
-        "Facilitator observations:\n" + debrief
+        f"Decisions:\n{decisions or 'None recorded'}\n\n"
+        f"Communications:\n{comms or 'None'}\n\n"
+        f"Facilitator observations:\n{debrief}"
     )
     return cached, user_prompt
 
 
-async def generate_executive_summary(session, exercise_id: int):
+async def generate_executive_summary(session, exercise_id: int, *, worker_owned=False):
     """Generate (or regenerate) the executive summary for one exercise. Upserts the
     single ExecutiveSummary row and resets ``edited``. Returns None when disabled."""
     from app.models.report_summary import ExecutiveSummary
@@ -451,6 +530,8 @@ async def generate_executive_summary(session, exercise_id: int):
         return None
 
     cached, user_prompt = _build_summary_context(report)
+    if worker_owned:
+        await session.commit()
     text = (await _call(provider, _SUMMARY_SYSTEM, cached, user_prompt)).strip()
 
     existing = (
@@ -522,17 +603,17 @@ async def queue_summary_pipeline(session: AsyncSession, exercise_id: int) -> boo
 async def run_summary_pipeline(exercise_id: int) -> None:
     """Background task (#113): draft the after-action executive summary."""
     try:
-        await _run_summary_pipeline(exercise_id)
+        return await _run_summary_pipeline(exercise_id)
     except Exception:
-        logger.exception("Summary pipeline failed for exercise %d", exercise_id)
+        failure = RuntimeError("LLM summary pipeline failed")
+    # Raise outside the handler so the queue cannot log the original exception chain.
+    raise failure
 
 
 async def _run_summary_pipeline(exercise_id: int) -> None:
     if active_provider() is None:
         logger.info("Summary pipeline skipped: no AI provider configured (LLM_PROVIDER)")
         return
-
-    from sqlmodel.ext.asyncio.session import AsyncSession
 
     from app.models.exercise import Exercise
 
@@ -541,7 +622,7 @@ async def _run_summary_pipeline(exercise_id: int) -> None:
         # Gate on the exercise's own AI opt-in too, matching the assessment path.
         if not exercise or not exercise.llm_enabled:
             return
-        await generate_executive_summary(session, exercise_id)
+        await generate_executive_summary(session, exercise_id, worker_owned=True)
 
 
 def summary_payload(s) -> dict:

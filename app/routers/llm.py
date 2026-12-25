@@ -94,12 +94,15 @@ async def update_llm_settings(
 
 
 @router.post("/test")
-async def test_llm_provider(current_user: AdminDep) -> dict[str, str]:
+async def test_llm_provider(current_user: AdminDep, session: SessionDep) -> dict[str, str]:
     """Exercise the server-selected provider without accepting a URL or prompt."""
     provider = active_provider()
     if provider is None:
         result = "disabled"
     else:
+        # Authentication was the only DB read. Detach the actor for the audit
+        # and return the connection before waiting for the provider.
+        await session.close()
         try:
             async with asyncio.timeout(10):
                 await provider.complete(
