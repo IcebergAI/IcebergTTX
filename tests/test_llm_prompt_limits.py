@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from app.models.inject import Inject, InjectState
 from app.services import llm_service as llm
 
 
@@ -39,7 +40,13 @@ async def test_response_prompt_preserves_selection_and_instructions(monkeypatch,
         title=long, description=long, injects=[node],
         participant_teams=[SimpleNamespace(id="ops", label="Operations")] * 500,
     )
-    inject = SimpleNamespace(title=long, content=long, scenario_node_id="a")
+    inject = Inject(
+        exercise_id=1,
+        title=long,
+        content=long,
+        scenario_node_id="a",
+        state=InjectState.released,
+    )
     original = "Reasoning " + long + " Conclusion"
     response = SimpleNamespace(id=1, assessment_id=None, content=original, selected_option="wait")
 
