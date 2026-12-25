@@ -100,7 +100,7 @@ async def defer_job(
     args: dict[str, Any] | None = None,
     scheduled_at: datetime | None = None,
     queue: str = QUEUE_DEFAULT,
-    priority: int = 0,
+    priority: int | None = None,
     lock: str | None = None,
     queueing_lock: str | None = None,
 ) -> None:
@@ -110,6 +110,11 @@ async def defer_job(
     work, and the worker is woken by a NOTIFY that Postgres releases at the same moment.
     Call this *before* the commit that makes the job's premise true.
     """
+    # Prefer due exercise events at the next free worker slot, including after
+    # a pause re-defers them. This does not interrupt jobs already running.
+    if priority is None:
+        priority = 1 if task_name in (TASK_RELEASE_INJECT, TASK_DELIVER_COMM) else 0
+
     connection = await session.connection()
     await connection.execute(
         _DEFER_SQL,

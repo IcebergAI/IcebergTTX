@@ -67,6 +67,38 @@ async def test_defer_job_writes_the_row_the_worker_will_pick_up(session: AsyncSe
     assert abs((jobs[0]["scheduled_at"] - when).total_seconds()) < 1
 
 
+async def test_due_exercise_jobs_are_picked_before_older_ai_jobs(session: AsyncSession):
+    # Use the worker's own claim function on an isolated queue in this transaction.
+    queue = "test_timed_priority"
+    for task in (task_queue.TASK_ASSESS_RESPONSE, task_queue.TASK_GENERATE_SUMMARY):
+        await task_queue.defer_job(session, task, queue=queue)
+    for task in (task_queue.TASK_RELEASE_INJECT, task_queue.TASK_DELIVER_COMM):
+        await task_queue.defer_job(
+            session, task, queue=queue, scheduled_at=task_queue.now() - timedelta(minutes=1)
+        )
+    await task_queue.defer_job(session, task_queue.TASK_RELEASE_INJECT, queue=queue, priority=0)
+
+    connection = await session.connection()
+    worker_id = await connection.scalar(
+        text("SELECT worker_id FROM procrastinate_register_worker_v1()")
+    )
+    claim = text(
+        "SELECT task_name, priority FROM procrastinate_fetch_job_v2("
+        "ARRAY[CAST(:queue AS varchar)], :worker_id)"
+    )
+    picked = [
+        (await connection.execute(claim, {"queue": queue, "worker_id": worker_id})).one()
+        for _ in range(5)
+    ]
+    assert picked == [
+        (task_queue.TASK_RELEASE_INJECT, 1),
+        (task_queue.TASK_DELIVER_COMM, 1),
+        (task_queue.TASK_ASSESS_RESPONSE, 0),
+        (task_queue.TASK_GENERATE_SUMMARY, 0),
+        (task_queue.TASK_RELEASE_INJECT, 0),
+    ]
+
+
 async def test_an_enqueue_is_visible_only_inside_its_transaction(session: AsyncSession):
     """The property everything else rests on.
 
