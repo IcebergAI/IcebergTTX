@@ -190,6 +190,13 @@ async def transition_state_with_history(
                 action=transition_action(previous_state, new_state),
             ),
         )
+        if new_state == ExerciseState.active:
+            from app.services.schedule_service import schedule_exercise_injects
+
+            # The CAS bypasses ORM synchronisation. Schedule from the updated
+            # start/resume clock before committing the transition and its jobs.
+            await session.refresh(exercise)
+            await schedule_exercise_injects(session, exercise)
         await session.commit()
     except Exception:
         await session.rollback()

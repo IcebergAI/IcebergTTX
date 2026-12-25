@@ -96,6 +96,44 @@ def test_a_descriptor_missing_fields_is_skipped():
 # ── The relay ─────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("already_subscribed", [False, True], ids=["initial", "reconnect"])
+async def test_subscription_only_reconnects_existing_local_sockets(monkeypatch, already_subscribed):
+    from unittest.mock import AsyncMock
+
+    from app.services import pg_listener, ws_manager
+
+    listener = pg_listener.Listener()
+    manager = ws_manager.ConnectionManager()
+    monkeypatch.setattr(pg_listener, "listener", listener)
+    monkeypatch.setattr(ws_manager, "manager", manager)
+    monkeypatch.setattr(ws_relay, "_installed", False)
+    ws_relay.install()
+    ws_relay.install()
+
+    if already_subscribed:
+        await listener._run_reconnect_hooks()
+
+    first, second, replacement = AsyncMock(), AsyncMock(), AsyncMock()
+    await manager.connect(first, 1, 42, "participant", None)
+    await manager.connect(second, 2, 43, "observer", None)
+
+    async def reconnect(*, code):
+        assert not manager._rooms
+        await manager.connect(replacement, 1, 42, "participant", None)
+
+    first.close.side_effect = reconnect
+    await asyncio.wait_for(listener._run_reconnect_hooks(), timeout=1)
+    first.close.assert_awaited_once_with(code=1012)
+    second.close.assert_awaited_once_with(code=1012)
+    replacement.close.assert_not_awaited()
+    assert list(manager._rooms) == [1]
+    assert manager._rooms[1][0].ws is replacement
+
+    await listener._run_reconnect_hooks()
+    replacement.close.assert_awaited_once_with(code=1012)
+    assert not manager._rooms
+
+
 async def test_a_peers_event_is_projected_here(relay_session, monkeypatch):
     seen: list[de.DomainEvent] = []
     monkeypatch.setitem(de._subscribers, de.SummaryGenerated, [_collect(seen)])

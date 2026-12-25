@@ -11,6 +11,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import engine
+from app.models.communication import Communication
 from app.models.exercise import Exercise, ExerciseState
 from app.models.inject import Inject, InjectState
 from app.models.response import Response
@@ -18,7 +19,7 @@ from app.models.scenario import Scenario
 from app.models.suggested_inject import SuggestedInject, SuggestedInjectStatus
 from app.models.user import User, UserRole
 from app.routers.suggested_injects import approve as approve_suggested_inject
-from app.schemas.scenario_json import InjectNode, ParticipantTeam, ScenarioDefinition
+from app.schemas.scenario_json import InjectNode, ParticipantTeam, ScenarioDefinition, TriggerComm
 from app.services.exercise_service import create_exercise, enrol_member, transition_state
 from app.services.inject_service import release_inject
 from app.services.response_service import submit_response
@@ -26,7 +27,7 @@ from app.services.scenario_service import create_scenario
 
 
 async def _persisted_active_exercise(
-    *, reviewer: User | None = None
+    *, reviewer: User | None = None, trigger: TriggerComm | None = None
 ) -> tuple[int, int, int, int, int]:
     """Create data committed outside the per-test rollback transaction."""
     unique = uuid4().hex
@@ -43,6 +44,8 @@ async def _persisted_active_exercise(
         )
         setup.add_all([facilitator, participant])
         start = InjectNode(id="start", title="Start", content="Respond")
+        if trigger is not None:
+            start.triggers_communications = [trigger]
         nodes = [start]
         teams = []
         if reviewer is not None:
@@ -264,6 +267,62 @@ async def test_stale_response_cannot_change_an_inactive_exercise(state):
             assert responses.first() is None
             assert (await check.get(Inject, inject_id)).state == InjectState.released
     finally:
+        await _cleanup(exercise_id, scenario, facilitator, participant)
+
+
+async def test_triggered_comm_claimed_during_resume_is_delivered(monkeypatch):
+    """Resume skips a waiting job that a worker claims before the resume commits."""
+    from app.services import schedule_service, task_queue
+
+    trigger = TriggerComm(
+        external_entity="Support", direction="inbound", subject="Update", body="Ready"
+    )
+    facilitator, participant, scenario, exercise_id, inject_id = await _persisted_active_exercise(
+        trigger=trigger
+    )
+    schedule = schedule_service.schedule_exercise_communications
+    job_filter = "task_name = :task AND args->>'exercise_id' = :exercise"
+    params = {"task": task_queue.TASK_DELIVER_COMM, "exercise": str(exercise_id)}
+
+    async def claim_after_scan(session, exercise):
+        await schedule(session, exercise)
+        conn = await session.connection()
+        jobs = await conn.execute(
+            text(f"SELECT status FROM procrastinate_jobs WHERE {job_filter}"), params
+        )
+        assert jobs.scalar_one() == "todo"
+        worker = tasks.create_task(
+            task_queue.deliver_triggered_comm(
+                exercise_id=exercise_id, inject_id=inject_id, node_id="start", trigger_index=0
+            )
+        )
+        # Commit only once PostgreSQL sees the worker waiting on this transaction.
+        # An unlocked worker instead finishes against the old paused state.
+        blocked = text(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+            "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        )
+        while not worker.done() and not (await conn.execute(blocked)).scalar_one():
+            await asyncio.sleep(0.01)
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as owner:
+            await release_inject(owner, await owner.get(Inject, inject_id), facilitator)
+            exercise = await transition_state(
+                owner, await owner.get(Exercise, exercise_id), ExerciseState.paused
+            )
+            monkeypatch.setattr(
+                schedule_service, "schedule_exercise_communications", claim_after_scan
+            )
+            async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+                await transition_state(owner, exercise, ExerciseState.active)
+            delivered = await owner.exec(
+                select(Communication).where(Communication.exercise_id == exercise_id)
+            )
+            assert delivered.one().trigger_key == "start:0"
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(text(f"DELETE FROM procrastinate_jobs WHERE {job_filter}"), params)
         await _cleanup(exercise_id, scenario, facilitator, participant)
 
 

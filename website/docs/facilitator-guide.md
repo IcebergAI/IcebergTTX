@@ -84,12 +84,14 @@ it. The clock is *pause-aware*: pausing the exercise defers the timer, and resum
 it with the remaining offset — a 20-minute inject in an exercise paused for 5 minutes fires
 25 minutes after the start, not 20.
 
-Scheduling never takes the room away from you. A scheduled inject can still be **released
-early**, and its schedule can be **cancelled** outright, from the same control:
+Use the clock icon beside a pending inject to **Set** a whole number of minutes from
+the start, or **Clear** the schedule for manual release.
 
-- **Set or change** a schedule on any pending inject — the clock icon in the inject tree.
-- **Release early** — the ordinary **Release** button, which cancels the pending timer.
-- **Cancel the schedule** — reverts the inject to manual-only release.
+- **Before Start**, you can change or clear any pending schedule.
+- **After Start**, schedules on injects present at launch are fixed for new exercises.
+  You can still schedule pending injects added during the run.
+- **Release early** with the ordinary **Release** button when the exercise is active
+  and the team's path allows it. The inject will only be released once.
 
 !!! note "A slow room gets the inject late, not never"
     A timer decides *when* an inject lands, never *which* branch the team is on. If the

@@ -106,6 +106,10 @@ def _do_run_migrations(connection) -> None:
         # and issuing any statement before this block would autobegin a second
         # transaction that Alembic never commits — silently discarding every migration.
         connection.exec_driver_sql(f"SELECT pg_advisory_xact_lock({_MIGRATION_LOCK_ID})")
+        # Only bound lock acquisition after the replicas have serialised. Keep
+        # operator limits and allow long-running work once its locks are held.
+        if connection.exec_driver_sql("SHOW lock_timeout").scalar_one() == "0":
+            connection.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
         context.run_migrations()
 
 

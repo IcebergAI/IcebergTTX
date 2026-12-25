@@ -62,6 +62,15 @@ async def _release_jobs(session: AsyncSession, inject_id: int | None = None) -> 
     return [job for job in jobs if job["args"].get("inject_id") == inject_id]
 
 
+async def _remove_start_job(session: AsyncSession, inject_id: int) -> None:
+    """Model an exhausted or missing start job for the re-arm and recovery tests."""
+    (job,) = await _release_jobs(session, inject_id)
+    connection = await session.connection()
+    await connection.execute(
+        text("DELETE FROM procrastinate_jobs WHERE id = :id"), {"id": job["id"]}
+    )
+
+
 async def _comm_jobs(session: AsyncSession, node_id: str | None = None) -> list[dict]:
     jobs = await _jobs(session, task_queue.TASK_DELIVER_COMM)
     if node_id is None:
@@ -379,6 +388,30 @@ async def test_releasing_early_leaves_a_harmless_job(
 # ── Runtime schedule editing (PATCH) ──────────────────────────────────────────
 
 
+async def test_exact_launch_freezes_seeded_schedule_but_allows_early_release(
+    client: AsyncClient, facilitator_token: str, participant_token: str,
+    session: AsyncSession, facilitator: User, participant: User,
+):
+    exercise = await _make_exercise(session, facilitator, participant, active=True)
+    path = f"/api/exercises/{exercise.id}/injects"
+    headers = AUTH(facilitator_token)
+    seeded, = (await client.get(path, headers=headers)).json()
+    assert seeded["created_during_run"] is False
+    inject = f"{path}/{seeded['id']}"
+    for offset in (45, None):
+        response = await client.patch(
+            f"{inject}/schedule", json={"release_offset_minutes": offset}, headers=headers,
+        )
+        assert response.status_code == 409
+        assert "frozen" in response.json()["detail"]
+    early = await client.post(f"{inject}/release", headers=headers)
+    assert early.status_code == 200
+    assert early.json()["release_offset_minutes"] == 30
+    visible = await client.get(inject, headers=AUTH(participant_token))
+    assert visible.status_code == 200
+    assert "created_during_run" not in visible.json()
+
+
 async def test_schedule_patch_enqueues_against_the_new_offset(
     client: AsyncClient, facilitator_token: str, session: AsyncSession,
     active_exercise: Exercise,
@@ -389,6 +422,7 @@ async def test_schedule_patch_enqueues_against_the_new_offset(
         headers=AUTH(facilitator_token),
     )
     assert created.status_code == 201
+    assert created.json()["created_during_run"] is True
     inject_id = created.json()["id"]
 
     r = await client.patch(
@@ -617,6 +651,7 @@ async def test_a_response_enqueues_the_release_the_cursor_reaches(
     exercise = await _linear_scheduled_exercise(session, facilitator, participant, offset=30)
     detect = await _inject_by_node(session, exercise.id, "detect")
     escalate = await _inject_by_node(session, exercise.id, "escalate")
+    await _remove_start_job(session, escalate.id)
 
     await client.post(
         f"/api/exercises/{exercise.id}/injects/{detect.id}/release",
@@ -652,6 +687,7 @@ async def test_the_cursor_enqueue_rides_the_responses_transaction(
     exercise = await _linear_scheduled_exercise(session, facilitator, participant, offset=30)
     detect = await _inject_by_node(session, exercise.id, "detect")
     escalate = await _inject_by_node(session, exercise.id, "escalate")
+    await _remove_start_job(session, escalate.id)
     detect.state = InjectState.released
     detect.released_at = datetime.now(UTC)
     session.add(detect)
@@ -680,7 +716,6 @@ async def test_cursor_reuses_waiting_release_but_rearms_after_claim(
     escalate = await _inject_by_node(session, exercise.id, "escalate")
     detect.state = InjectState.released
     detect.released_at = datetime.now(UTC)
-    await schedule_service.schedule_exercise_injects(session, exercise)
     await session.commit()
     (original,) = await _release_jobs(session, escalate.id)
 
@@ -753,6 +788,7 @@ async def test_an_overdue_scheduled_inject_is_enqueued_for_now_when_the_cursor_a
     exercise = await _linear_scheduled_exercise(session, facilitator, participant, offset=30)
     detect = await _inject_by_node(session, exercise.id, "detect")
     escalate = await _inject_by_node(session, exercise.id, "escalate")
+    await _remove_start_job(session, escalate.id)
     # 45 minutes into a 30-minute offset: the countdown expired while the team was still
     # working on `detect`.
     exercise.started_at = datetime.now(UTC) - timedelta(minutes=45)
@@ -823,6 +859,8 @@ async def test_a_response_does_not_enqueue_the_branch_the_team_did_not_take(
     triage = await _inject_by_node(session, exercise.id, "triage")
     containment = await _inject_by_node(session, exercise.id, "containment")
     spread = await _inject_by_node(session, exercise.id, "spread")
+    await _remove_start_job(session, containment.id)
+    await _remove_start_job(session, spread.id)
 
     await client.post(
         f"/api/exercises/{exercise.id}/injects/{triage.id}/release",
@@ -1191,6 +1229,7 @@ async def test_reconcile_enqueues_what_has_no_live_job(
         reconcile_session, facilitator, participant, offset=30, active=True
     )
     inject = await _first_inject(reconcile_session, ex.id)
+    await _remove_start_job(reconcile_session, inject.id)
     assert await _release_jobs(reconcile_session, inject.id) == []
 
     await schedule_service.reconcile_release_jobs()
@@ -1230,10 +1269,45 @@ async def test_a_release_that_rolls_back_enqueues_nothing(
     # Held as plain ints: the rollback below expires every instance, and re-reading one
     # to learn its id would be a query about the state under test.
     inject_id = inject.id
+    await _remove_start_job(session, inject_id)
+    await session.commit()
 
     await session.begin_nested()
     await schedule_service.defer_inject_release(session, ex, inject)
     assert len(await _release_jobs(session, inject_id)) == 1
     await session.rollback()
 
+    assert await _release_jobs(session, inject_id) == []
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_failed_schedule_rolls_back_activation_and_job(
+    session: AsyncSession, facilitator: User, participant: User, monkeypatch, resume: bool,
+):
+    exercise = await _make_exercise(session, facilitator, participant, active=resume)
+    exercise_id = exercise.id
+    inject_id = (await _first_inject(session, exercise_id)).id
+    if resume:
+        exercise = await transition_state(session, exercise, ExerciseState.paused)
+        await _remove_start_job(session, inject_id)
+        await session.commit()
+
+    before = (exercise.state, exercise.started_at, exercise.paused_at)
+    history = select(ExerciseStateTransition.id).where(
+        ExerciseStateTransition.exercise_id == exercise_id
+    )
+    transitions = set((await session.exec(history)).all())
+    schedule = schedule_service.schedule_exercise_injects
+
+    async def fail_after_enqueue(session, exercise):
+        await schedule(session, exercise)
+        assert len(await _release_jobs(session, inject_id)) == 1
+        raise RuntimeError("scheduling failed")
+
+    monkeypatch.setattr(schedule_service, "schedule_exercise_injects", fail_after_enqueue)
+    with pytest.raises(RuntimeError, match="scheduling failed"):
+        await transition_state(session, exercise, ExerciseState.active)
+
+    stored = await session.get(Exercise, exercise_id, populate_existing=True)
+    assert (stored.state, stored.started_at, stored.paused_at) == before
+    assert set((await session.exec(history)).all()) == transitions
     assert await _release_jobs(session, inject_id) == []

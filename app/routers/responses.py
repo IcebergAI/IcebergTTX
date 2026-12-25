@@ -127,11 +127,6 @@ async def submit(
     # The facilitator frame (response + resolved branch + progression) is projected from
     # the committed ResponseSubmitted event, dispatched by submit_response itself.
 
-    if exercise.llm_enabled:
-        assert response.id is not None
-        await queue_llm_pipeline(session, response.id, body.inject_id, exercise_id)
-        await session.commit()
-
     participant_progression = await progression_snapshot(session, exercise_id, group_id=group_id)
     return response_payload(response, progression=participant_progression)
 

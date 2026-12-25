@@ -61,6 +61,14 @@ class ConnectionManager:
             # Drop the emptied room instead of leaving a dead key behind (#252).
             del self._rooms[exercise_id]
 
+    async def reconnect_all(self) -> None:
+        """Ask local clients to reconnect after a gap in the event subscription."""
+        # Detach before awaiting. A replacement socket joining during a slow close
+        # belongs to the restored subscription and must stay in its room.
+        sockets = {id(c.ws): c.ws for room in self._rooms.values() for c in room}
+        self._rooms.clear()
+        await asyncio.gather(*(self._safe_close(ws, code=1012) for ws in sockets.values()))
+
     async def close_user_connections(self, user_id: int, code: int = 4003) -> None:
         """Close every live socket for a user after authorization changes.
 
@@ -155,6 +163,16 @@ class ConnectionManager:
         others = [c for c in conns if c.role != "facilitator"]
         await self._send_to_many(others, message)
         await self._send_to_many(facilitators, facilitator_message)
+
+    async def send_to_participant_group(
+        self, exercise_id: int, group_id: str | None, message: dict
+    ) -> None:
+        # None is the unassigned context, never a wildcard. Unlike inject releases,
+        # a team's completion notice does not go to observers or facilitators.
+        conns = self._matching(
+            exercise_id, lambda c: c.role == "participant" and c.group_id == group_id
+        )
+        await self._send_to_many(conns, message)
 
     async def send_to_facilitators(self, exercise_id: int, message: dict) -> None:
         conns = self._matching(exercise_id, lambda c: c.role == "facilitator")

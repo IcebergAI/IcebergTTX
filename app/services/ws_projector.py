@@ -168,8 +168,9 @@ async def on_response_submitted(session: AsyncSession, ev: ResponseSubmitted) ->
     ``next_injects`` and the progression snapshot are recomputed here rather than carried
     on the event, because both are post-commit reads — the pending-inject filter and the
     cursor can only be read once the response is durable. They were computed post-commit
-    before this seam too, so the payload is unchanged.
+    before this seam too. Participants receive only their own context's completion.
     """
+    from app.models.inject import Inject, InjectState
     from app.models.response import Response
     from app.services.progression_service import progression_snapshot
     from app.services.response_service import (
@@ -181,11 +182,29 @@ async def on_response_submitted(session: AsyncSession, ev: ResponseSubmitted) ->
     r = await session.get(Response, ev.response_id)
     if r is None:
         return _gone("response", ev.response_id)
+    inject = await session.get(Inject, r.inject_id)
+    if inject is None:
+        return _gone("inject", r.inject_id)
     next_ids = await compute_next_inject_ids(
         session, ev.exercise_id, r.inject_id, r.selected_option
     )
     next_injects = await pending_next_injects(session, ev.exercise_id, next_ids, r.group_id)
     progression = await progression_snapshot(session, ev.exercise_id, include_all_groups=True)
+    # A saved response is not necessarily a resolution. Only the first answer
+    # from a seeded context resolves it, even while the shared inject stays open.
+    for row in progression["resolutions"]:
+        if (
+            row["inject_id"] == r.inject_id
+            and row["group_id"] == (r.group_id or inject.group_id)
+            and row["state"] == InjectState.resolved
+            and row["resolved_by"] == r.user_id
+        ):
+            await manager.send_to_participant_group(
+                ev.exercise_id,
+                row["group_id"],
+                _frame("brief_resolved", ev.exercise_id, {"inject_id": r.inject_id}),
+            )
+            break
     await manager.send_to_facilitators(
         ev.exercise_id,
         _frame(
@@ -193,6 +212,7 @@ async def on_response_submitted(session: AsyncSession, ev: ResponseSubmitted) ->
             ev.exercise_id,
             {
                 "response": response_payload(r),
+                "inject_state": inject.state,
                 # scenario-node ids, not Inject ids — see next_injects[] for the latter
                 "next_inject_ids": [item["scenario_node_id"] for item in next_injects],
                 "next_injects": next_injects,

@@ -195,6 +195,14 @@ async def test_suggest_inject_stores_suggestion(
     assert replay_created is False
     assert replayed.id == suggested.id
     provider.complete.assert_awaited_once()
+    _, context, prompt, _ = provider.complete.await_args.args
+    catalog = context.split("Participant teams: ", 1)[1].splitlines()[0]
+    assert json.loads(catalog) == [
+        {"id": "it_ops", "label": "IT Ops"},
+        {"id": "legal", "label": "Legal"},
+    ]
+    assert "case-sensitive id values" in prompt
+    assert "never labels" in prompt
     assert suggested.id is not None
     assert suggested.exercise_id == active_exercise.id
     assert suggested.title == "Ransomware Note Found"
@@ -202,8 +210,18 @@ async def test_suggest_inject_stores_suggestion(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"title": "Update", "target_teams": ["unknown"]}, "not in this scenario"),
+        ({"title": "Update", "target_teams": ["IT Ops"]}, "not in this scenario"),
+        ({"title": "Update", "target_teams": "it_ops"}, "target_teams"),
+        ({"target_teams": ["unknown"]}, "not in this scenario"),
+    ],
+)
 async def test_suggest_inject_rejects_unknown_provider_target_teams(
-    session: AsyncSession, facilitator: User, sample_scenario, active_exercise: Exercise
+    session: AsyncSession, facilitator: User, sample_scenario, active_exercise: Exercise,
+    payload, error,
 ):
     from app.models.inject import Inject, InjectState
     from app.models.response import Response
@@ -236,10 +254,8 @@ async def test_suggest_inject_rejects_unknown_provider_target_teams(
 
     with patch(
         "app.services.llm_service.active_provider",
-        return_value=_fake_provider(
-            '{"title":"Unsafe","content":"x","target_teams":["unknown"]}'
-        ),
-    ), pytest.raises(ValueError, match="not in this scenario"):
+        return_value=_fake_provider(json.dumps({"content": "Update", **payload})),
+    ), pytest.raises(ValueError, match=error):
         await suggest_inject(session, response, inject, active_exercise, definition)
 
 
@@ -821,3 +837,64 @@ async def test_run_llm_pipeline_rejects_mismatched_response_inject_relationship(
 
     provider.complete.assert_not_awaited()
     manager.send_to_facilitators.assert_not_called()
+
+
+async def test_failed_assessment_enqueue_rolls_back_response_and_job(
+    session: AsyncSession, client: AsyncClient, facilitator_token: str,
+    participant: User, active_exercise: Exercise, monkeypatch,
+):
+    from app.models.inject import Inject, InjectState
+    from app.models.response import Response
+    from app.services import llm_service
+    from app.services.response_service import submit_response
+
+    exercise_id = active_exercise.id
+    active_exercise.llm_enabled = True
+    await session.commit()
+    inject_id = await _first_released_inject_id(client, facilitator_token, exercise_id)
+    enqueue = llm_service.queue_llm_pipeline
+    jobs = text(
+        "SELECT count(*) FROM procrastinate_jobs "
+        "WHERE task_name = :task AND args->>'exercise_id' = :exercise"
+    )
+    params = {"task": task_queue.TASK_ASSESS_RESPONSE, "exercise": str(exercise_id)}
+
+    async def fail_after_enqueue(session, *args):
+        assert await enqueue(session, *args)
+        assert (await (await session.connection()).execute(jobs, params)).scalar_one() == 1
+        raise RuntimeError("assessment queue failed")
+
+    monkeypatch.setattr(llm_service, "queue_llm_pipeline", fail_after_enqueue)
+    with pytest.raises(RuntimeError, match="assessment queue failed"):
+        await submit_response(
+            session, exercise_id=exercise_id, inject_id=inject_id,
+            user_id=participant.id, group_id="it_ops", content="Review", selected_option="opt_a",
+        )
+    assert (await (await session.connection()).execute(jobs, params)).scalar_one() == 0
+    assert (await session.exec(select(Response).where(Response.inject_id == inject_id))).all() == []
+    assert (await session.get(Inject, inject_id)).state == InjectState.released
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_automatic_assessment_respects_exercise_setting(
+    session: AsyncSession, client: AsyncClient, facilitator_token: str,
+    participant_token: str, active_exercise: Exercise, enabled: bool,
+):
+    active_exercise.llm_enabled = enabled
+    await session.commit()
+    inject_id = await _first_released_inject_id(client, facilitator_token, active_exercise.id)
+    result = await _submit(client, participant_token, active_exercise.id, inject_id)
+    assert result.status_code == 201
+    response_id = result.json()["id"]
+    connection = await session.connection()
+    count = await connection.execute(
+        text("SELECT count(*) FROM procrastinate_jobs WHERE queueing_lock=:key"),
+        {"key": f"assess:{response_id}"},
+    )
+    assert count.scalar_one() == int(enabled)
+    if enabled:
+        retry = await client.post(
+            f"/api/exercises/{active_exercise.id}/responses/{response_id}/assess",
+            headers={"Authorization": f"Bearer {facilitator_token}"},
+        )
+        assert retry.json() == {"detail": "Assessment already queued"}

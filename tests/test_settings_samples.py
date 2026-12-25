@@ -132,7 +132,7 @@ async def test_demo_with_multi_team_start_releases_the_enrolled_teams_inject(
     audience and fails the whole demo load (#269). The pick must be the enrolled
     team's inject — and activation must arm the sample's schedules."""
     from app.schemas.scenario_json import ScenarioDefinition
-    from app.services import sample_service
+    from app.services import sample_service, schedule_service
 
     definition = ScenarioDefinition.model_validate(
         {
@@ -160,7 +160,7 @@ async def test_demo_with_multi_team_start_releases_the_enrolled_teams_inject(
     async def spy_schedule(session_, exercise) -> None:
         armed.append(exercise.id)
 
-    monkeypatch.setattr(sample_service, "schedule_exercise_injects", spy_schedule)
+    monkeypatch.setattr(schedule_service, "schedule_exercise_injects", spy_schedule)
 
     resp = await client.post(
         "/api/settings/samples/scenarios/whatever/demo-exercise",

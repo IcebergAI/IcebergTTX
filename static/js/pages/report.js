@@ -14,6 +14,8 @@ document.addEventListener('alpine:init', () => {
     summary: null,
     summaryText: '',
     summaryDrafting: false,
+    draftTimeout: null,
+    draftNotice: '',
     summarySaving: false,
     summarySaved: false,
     summarySavedTimeout: null,
@@ -29,30 +31,47 @@ document.addEventListener('alpine:init', () => {
       if (!this.destroyed) this.connectWs();
     },
 
-    async load() {
+    async load(current = () => !this.destroyed) {
+      const previous = this.summary;
       const [rr, sr] = await Promise.all([
         apiFetch(`/exercises/${exerciseId}/report`),
         apiFetch(`/exercises/${exerciseId}/report/summary`),
       ]);
-      if (rr && rr.ok) this.report = await rr.json();
-      else this.error = 'Could not load the report.';
-      if (sr && sr.ok) {
-        const s = await sr.json();
-        this.available = s.available;
-        this.summary = s.summary;
-        this.summaryText = s.summary ? s.summary.summary_text : '';
-      }
+      const report = rr?.ok ? await rr.json() : null;
+      const state = sr?.ok ? await sr.json() : null;
+      if (!current()) return;
+      if (report) {
+        if (!this.report) this.error = '';
+        this.report = report;
+      } else if (!this.report) this.error = 'Could not load the report.';
+      if (state && this.summary === previous) this.applySummaryState(state);
       this.loading = false;
+    },
+
+    applySummaryState(state) {
+      this.available = state.available;
+      if (state.summary || !this.summary) this.applySummary(state.summary);
+      if (!this.available && this.summaryDrafting) this.finishDraft('AI drafting is unavailable.');
+    },
+
+    applySummary(summary) {
+      // The server stamps each generation in UTC. A delayed event must not replace a newer one.
+      if (summary && this.summary && summary.generated_at < this.summary.generated_at) return;
+      // Keep edits made before or during reconnect, including a cleared draft.
+      if (this.summaryText === (this.summary?.summary_text ?? '')) {
+        this.summaryText = summary?.summary_text ?? '';
+      }
+      if (summary?.generated_at && summary.generated_at !== this.summary?.generated_at) {
+        this.finishDraft();
+      }
+      this.summary = summary;
     },
 
     connectWs() {
       DT.connectExerciseWs(exerciseId, this, {
+        onOpen: current => this.load(current),
         onMessage: (msg) => {
-          if (msg.type === 'summary_ready') {
-            this.summary = msg.payload;
-            this.summaryText = msg.payload.summary_text;
-            this.summaryDrafting = false;
-          }
+          if (msg.type === 'summary_ready') this.applySummary(msg.payload);
         },
       });
     },
@@ -83,7 +102,9 @@ document.addEventListener('alpine:init', () => {
 
     // ── Summary ──
     get hasSummary() { return !!this.summary; }, // a drafted/edited summary exists
-    get showSummarySection() { return this.available || this.hasSummary; },
+    get showSummarySection() {
+      return this.available || this.hasSummary || !!this.summaryText || !!this.draftNotice;
+    },
     qualityLabel(q) { return QUALITY_LABEL[q] || q; },
     qualityClass(q) {
       const map = { good: 'bg-st-active', adequate: 'bg-st-paused', poor: 'bg-st-completed' };
@@ -94,15 +115,50 @@ document.addEventListener('alpine:init', () => {
       return teams.join(', ');
     },
 
-    async draftSummary() {
-      this.summaryDrafting = true;
-      this.error = '';
-      const r = await apiFetch(`/exercises/${exerciseId}/report/summary`, { method: 'POST' });
-      if (!r || !r.ok) {
-        this.summaryDrafting = false;
-        this.error = 'Could not start the AI summary.';
+    finishDraft(notice = '') {
+      clearTimeout(this.draftTimeout);
+      this.draftTimeout = null;
+      this.summaryDrafting = false;
+      this.draftNotice = notice;
+    },
+
+    async checkDraft(timer) {
+      // The API exposes the saved summary, not job status. Check once, never requeue.
+      if (this.draftTimeout !== timer) return;
+      let state;
+      try {
+        const r = await apiFetch(`/exercises/${exerciseId}/report/summary`, {
+          signal: AbortSignal.timeout(10000),
+        });
+        state = await readJson(r);
+      } catch { /* A failed or unsupported status check still releases the draft button. */ }
+      if (this.draftTimeout !== timer) return;
+      if (state) this.applySummaryState(state);
+      if (this.summaryDrafting) {
+        this.finishDraft('No new summary confirmed. Drafting may still be running. '
+          + 'Trying again may start another AI request.');
       }
-      // success arrives over the WebSocket as summary_ready
+    },
+
+    async draftSummary() {
+      if (this.destroyed || !this.available || this.summaryDrafting || this.summarySaving) return;
+      if (this.draftNotice && !confirm(
+        'The previous draft may still be running. Start another AI request?',
+      )) return;
+      this.summaryDrafting = true;
+      this.draftNotice = '';
+      this.error = '';
+      // A minute is a status check, not the provider timeout.
+      const timer = setTimeout(() => this.checkDraft(timer), 60000);
+      this.draftTimeout = timer;
+      const r = await apiFetch(`/exercises/${exerciseId}/report/summary`, { method: 'POST' });
+      if (this.draftTimeout !== timer) return;
+      if (r?.status === 409) {
+        this.available = false;
+        this.finishDraft('AI drafting is unavailable.');
+      } else if (!r?.ok) {
+        this.finishDraft('Could not confirm the AI summary request.');
+      }
     },
 
     async saveSummary() {
@@ -128,14 +184,9 @@ document.addEventListener('alpine:init', () => {
 
     destroy() {
       this.destroyed = true;
+      this.finishDraft();
       clearTimeout(this.summarySavedTimeout);
-      if (this.ws) {
-        this.ws.onclose = null;
-        try { this.ws.close(); } catch { /* noop */ }
-        this.ws = null;
-      }
-      if (this.pingInterval) clearInterval(this.pingInterval);
-      if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+      this.disconnectWs?.();
     },
   }));
 });

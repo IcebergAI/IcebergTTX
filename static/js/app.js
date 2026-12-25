@@ -305,7 +305,8 @@ const uiHelpers = {
 // (retrying can't succeed and each retry emits a server-side audit event), and
 // are handled per-code in onclose (4001 -> re-auth, 4003 -> access-denied).
 
-function connectExerciseWs(exerciseId, component, { viewParams = false, onMessage = null } = {}) {
+function connectExerciseWs(exerciseId, component, options = {}, attempt = 0) {
+  const { viewParams, onMessage, onOpen } = options;
   if (component.destroyed) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const params = new URLSearchParams();
@@ -318,19 +319,47 @@ function connectExerciseWs(exerciseId, component, { viewParams = false, onMessag
   const qs = params.toString();
   const ws = new WebSocket(`${proto}://${location.host}/ws/exercises/${exerciseId}${qs ? '?' + qs : ''}`);
   component.ws = ws;
+  const current = () => !component.destroyed && component.ws === ws;
+  let revision = 0;
+  component.disconnectWs = () => {
+    clearTimeout(component.reconnectTimeout);
+    clearInterval(component.pingInterval);
+    component.reconnectTimeout = null;
+    component.pingInterval = null;
+    component.wsConnected = false;
+    component.ws = null;
+    component.disconnectWs = null;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.close();
+  };
 
-  ws.onopen = () => {
+  ws.onopen = async () => {
     // A component may switch exercises while this socket is still opening.
     // Never let the superseded connection install timers or receive events.
-    if (component.ws !== ws) {
+    if (!current()) {
       ws.close();
       return;
     }
     component.wsConnected = true;
+    component.wsAccessDenied = false;
     component.pingInterval = setInterval(() => {
-      if (component.ws && component.ws.readyState === WebSocket.OPEN)
-        component.ws.send(JSON.stringify({ type: 'ping' }));
+      if (current() && ws.readyState === WebSocket.OPEN) {
+        attempt = 0; // Only reset backoff once the connection has stayed up.
+        ws.send(JSON.stringify({ type: 'ping' }));
+      }
     }, 30000);
+
+    // The initial GET also predates the subscription. A frame during a refresh
+    // wins immediately; coalesce overlapping frames into one fresh read.
+    if (!onOpen) return;
+    const connected = () => current() && component.wsConnected;
+    while (connected()) {
+      const start = revision;
+      await onOpen(() => connected() && start === revision);
+      if (start === revision) break;
+    }
   };
 
   ws.onclose = (ev) => {
@@ -355,17 +384,28 @@ function connectExerciseWs(exerciseId, component, { viewParams = false, onMessag
       component.wsAccessDenied = true;
       return;
     }
-    component.reconnectTimeout = setTimeout(
-      () => connectExerciseWs(exerciseId, component, { viewParams, onMessage }),
-      3000,
-    );
+    const ceiling = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
+    component.reconnectTimeout = setTimeout(() => {
+      if (!current()) return;
+      component.disconnectWs();
+      connectExerciseWs(exerciseId, component, options, attempt + 1);
+    }, ceiling * (0.5 + Math.random() / 2));
   };
 
   if (onMessage) {
     ws.onmessage = (ev) => {
-      if (component.ws !== ws) return;
+      if (!current() || !component.wsConnected) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
+      if (!msg || msg.type === 'pong') return;
+      // A local transition and an earlier relayed transition can arrive out of order.
+      // Compare IDs within this exercise only, retaining the high-water mark on reconnect.
+      if (msg.type === 'exercise_state_change' && Number.isSafeInteger(msg.payload?.transition_id)) {
+        const id = msg.payload.transition_id;
+        if (component.wsTransition?.exerciseId === exerciseId && id <= component.wsTransition.id) return;
+        component.wsTransition = { exerciseId, id };
+      }
+      revision++;
       onMessage(msg);
     };
   }
@@ -460,22 +500,24 @@ document.addEventListener('alpine:init', () => {
     exercisesRequestGeneration: 0,
 
     async init() {
+      this.listeners = new AbortController();
+      const { signal } = this.listeners;
       document.addEventListener('dt:soft-navigated', (event) => {
         this.currentPath = event.detail.path;
         this.refreshUnread();
-      });
+      }, { signal });
       // sidebarNav lives outside #app-main, so the soft-nav engine never re-runs init().
       // Pages that change an exercise's lifecycle announce it, and only then do we refetch
       // — navigating alone is not a lifecycle change, and the page is already fetching.
       document.addEventListener('dt:exercises-changed', async () => {
         await this.refreshExercises();
         this.refreshUnread();
-      });
+      }, { signal });
       // Inbox actions announce local changes; the shell socket below covers
       // messages received while any other route is open.
       document.addEventListener('dt:comms-changed', () => {
         this.refreshUnread();
-      });
+      }, { signal });
       if (isAuthPage()) return;
       // No localStorage-token gate: shell pages are only served to an authenticated
       // request (ui.py redirects anonymous visitors to /login server-side), so the
@@ -486,6 +528,7 @@ document.addEventListener('alpine:init', () => {
         apiFetch('/auth/me'),
         this.refreshExercises().then(() => this.refreshUnread()),
       ]);
+      if (this.destroyed) return;
       this.user = await readJson(mr);
       // Temp-password gate (#66): an admin-reset user must set their own password
       // before doing anything else. Enforced UI-side — hold them on /settings.
@@ -502,12 +545,12 @@ document.addEventListener('alpine:init', () => {
       }
     },
 
-    async refreshExercises() {
+    async refreshExercises(current = () => !this.destroyed) {
       const generation = ++this.exercisesRequestGeneration;
       const er = await apiFetch('/exercises');
       if (!er || !er.ok) return;
       const exs = await readJson(er, []);
-      if (generation !== this.exercisesRequestGeneration || this.destroyed) return;
+      if (generation !== this.exercisesRequestGeneration || !current()) return;
       this.liveExercises = exs.filter(e => e.state === 'active');
       this.syncExerciseWs();
     },
@@ -516,19 +559,16 @@ document.addEventListener('alpine:init', () => {
       const id = this.currentExerciseId;
       if (id === this.wsExerciseId && this.ws) return;
 
-      if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-      if (this.pingInterval) clearInterval(this.pingInterval);
-      this.reconnectTimeout = null;
-      this.pingInterval = null;
-      const previous = this.ws;
-      this.ws = null;
-      this.wsConnected = false;
+      this.disconnectWs?.();
       this.wsExerciseId = id;
-      if (previous) previous.close();
       if (!id || this.destroyed) return;
 
       connectExerciseWs(id, this, {
         viewParams: true,
+        onOpen: async current => {
+          await this.refreshExercises(current);
+          if (current() || !this.currentExerciseId) await this.refreshUnread();
+        },
         onMessage: (msg) => {
           if (msg.type === 'communication_received') this.refreshUnread();
           if (msg.type === 'exercise_state_change') {
@@ -541,6 +581,7 @@ document.addEventListener('alpine:init', () => {
     // Unread comms for the exercise the rail is currently pointed at. Scoped
     // server-side to what this viewer may actually read.
     async refreshUnread() {
+      if (this.destroyed) return;
       const generation = ++this.unreadRequestGeneration;
       const id = this.currentExerciseId;
       if (!id) {
@@ -567,14 +608,10 @@ document.addEventListener('alpine:init', () => {
 
     destroy() {
       this.destroyed = true;
+      this.listeners?.abort();
       this.unreadRequestGeneration++;
-      if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-      if (this.pingInterval) clearInterval(this.pingInterval);
-      this.reconnectTimeout = null;
-      this.pingInterval = null;
-      const ws = this.ws;
-      this.ws = null;
-      if (ws) ws.close();
+      this.exercisesRequestGeneration++;
+      this.disconnectWs?.();
     },
 
     get initials() {

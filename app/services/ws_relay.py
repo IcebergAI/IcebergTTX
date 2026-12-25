@@ -90,5 +90,9 @@ def install() -> None:
         return
     _installed = True
     from app.services.pg_listener import listener
+    from app.services.ws_manager import manager
 
     listener.register(pg_bus.CHANNEL_EVENTS, handle)
+    # Startup does not wait for LISTEN. Even the first subscription can follow
+    # a gap for sockets already serving clients. An empty manager is a no-op.
+    listener.on_reconnect(pg_bus.CHANNEL_EVENTS, manager.reconnect_all)

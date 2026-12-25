@@ -7,6 +7,7 @@ Add --headed to watch the browser.
 import json
 import os
 import re
+from contextlib import closing
 
 import pytest
 
@@ -509,6 +510,56 @@ def test_facilitator_console_renders(page: Page):
     expect(page.locator("body")).to_contain_text("Injects")
 
 
+def test_console_schedule_freeze_and_runtime_retry(page: Page):
+    login_facilitator(page)
+    exercise_id = _make_exercise(page, _make_scenario(page))
+    path = f"/exercises/{exercise_id}"
+    page.goto(f"{BASE}{path}/facilitate")
+    rows = page.get_by_test_id("facilitator-pane-injects").locator(".node")
+    seeded = rows.filter(has_text="Initial Alert")
+    clock = "Schedule an automatic release"
+    seeded.get_by_role("button", name=clock).click()
+    seeded.get_by_role("spinbutton").fill("30")
+    seeded.get_by_role("button", name="Set", exact=True).click()
+    expect(seeded.get_by_role("button", name="Clear")).to_be_visible()
+    page.get_by_role("button", name="Start", exact=True).click()
+    expect(seeded.get_by_text("Schedule fixed at launch")).to_be_visible()
+    expect(seeded.get_by_role("button", name=clock)).to_be_hidden()
+    expect(seeded.get_by_role("button", name="Clear")).to_be_hidden()
+    expect(seeded.get_by_role("button", name="Release", exact=True)).to_be_enabled()
+
+    created = api_post(page, f"{path}/injects", {"title": "Runtime update", "content": "News"})
+    assert created.status == 201
+    page.reload()
+    runtime = rows.filter(has_text="Runtime update")
+    runtime.get_by_role("button", name=clock).click()
+    minutes = runtime.get_by_role("spinbutton")
+    minutes.fill("45")
+    schedule_url = _api_url(f"{path}/injects/{created.json()['id']}/schedule")
+    page.route(
+        schedule_url,
+        lambda route: route.fulfill(status=409, json={"detail": "Schedule conflict"}),
+        times=1,
+    )
+    save = runtime.get_by_role("button", name="Set", exact=True)
+    save.click()
+    expect(runtime.get_by_role("alert")).to_contain_text("Schedule conflict")
+    expect(minutes).to_have_value("45")
+    expect(minutes).to_be_editable()
+    with page.expect_response(schedule_url) as retry:
+        save.click()
+    assert retry.value.ok
+    assert retry.value.json()["release_offset_minutes"] == 45
+    clear = runtime.get_by_role("button", name="Clear")
+    expect(clear).to_be_visible()
+    expect(runtime.get_by_role("alert")).to_be_hidden()
+    with page.expect_response(schedule_url) as cleared:
+        clear.click()
+    assert cleared.value.ok
+    assert cleared.value.json()["release_offset_minutes"] is None
+    expect(clear).to_be_hidden()
+
+
 def test_console_navigation_and_live_rail_after_pause(page: Page):
     login_facilitator(page)
     exercise_id = _make_exercise(page, _make_scenario(page))
@@ -874,6 +925,62 @@ def test_facilitator_releases_inject_visible_to_participant(page: Page, browser:
     # The released inject should be visible (loaded on page init)
     expect(p.locator("body")).to_contain_text("Initial Alert", timeout=6000)
     ctx.close()
+
+
+@pytest.mark.parametrize("offline", [False, True], ids=["live", "reconnect"])
+def test_teammate_advances_after_first_response(page: Page, browser: Browser, offline: bool):
+    """A second team member can answer the next brief without reloading (#347, #348)."""
+    login_facilitator(page)
+    exercise_id = _make_exercise(page, _make_scenario(page))
+    path = f"/exercises/{exercise_id}"
+    email = f"teammate-{exercise_id}@deep.test"
+    registered = api_post(page, "/auth/register", {
+        "email": email, "display_name": "Test teammate", "team": "it_ops",
+        "password": "password1234",
+    })
+    assert registered.status == 201, registered.text()
+    _enrol_participant(page, exercise_id)
+    _enrol_participant(page, exercise_id, email)
+    assert api_post(page, f"{path}/start").ok
+    ids = {i["scenario_node_id"]: i["id"] for i in api_get(page, f"{path}/injects").json()}
+    first, second = ids["inject_01"], ids["inject_02"]
+    assert api_post(page, f"{path}/injects/{first}/release").ok
+
+    with (
+        closing(browser.new_context()) as sender_ctx,
+        closing(browser.new_context()) as peer_ctx,
+    ):
+        sender, peer = sender_ctx.new_page(), peer_ctx.new_page()
+        login_participant(sender)
+        login(peer, email)
+        for view in (sender, peer):
+            view.goto(f"{BASE}{path}/participate")
+            expect(view.get_by_text("Connected", exact=True)).to_be_visible()
+            expect(view.locator(f"#resp_{first}")).to_be_editable()
+
+        if offline:
+            peer_ctx.set_offline(True)
+            # Offline emulation can leave an established WebSocket open.
+            peer.locator('[x-data^="participantView"]').evaluate(
+                "el => el._x_dataStack[0].ws?.close()"
+            )
+            expect(peer.get_by_text("Disconnected", exact=True)).to_be_visible()
+
+        sender.get_by_role("radio", name="Isolate").check()
+        sender.locator(f"#resp_{first}").fill("Review the initial alert.")
+        sender.get_by_role("button", name="Submit response").click()
+        expect(sender.get_by_text("You submitted a response")).to_be_visible()
+        if not offline:
+            expect(peer.locator(f"#resp_{first}")).to_have_count(0)
+        assert api_post(page, f"{path}/injects/{second}/release").ok
+        if offline:
+            expect(peer.locator(f"#resp_{second}")).to_have_count(0)
+            peer_ctx.set_offline(False)
+            expect(peer.get_by_text("Connected", exact=True)).to_be_visible(timeout=12000)
+
+        expect(peer.locator(f"#resp_{second}")).to_be_editable()
+        expect(peer.locator(f"#resp_{first}")).to_have_count(0)
+        expect(peer.get_by_text("You submitted a response")).to_have_count(0)
 
 
 # ── Communications ────────────────────────────────────────────────────────────

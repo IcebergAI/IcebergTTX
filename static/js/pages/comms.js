@@ -52,6 +52,7 @@ document.addEventListener('alpine:init', () => {
       const me = await apiFetch('/auth/me');
       if (me && me.ok) {
         const d = await me.json();
+        if (this.destroyed) return;
         this.isF = d.role === 'facilitator';
       }
       if (this.destroyed) return;
@@ -64,12 +65,30 @@ document.addEventListener('alpine:init', () => {
     async loadTeamOptions() {
       const teams = await apiFetch(`/exercises/${exerciseId}/teams`);
       if (!teams || !teams.ok) return;
-      this.teamOptions = await teams.json();
+      const options = await teams.json();
+      if (!this.destroyed) this.teamOptions = options;
     },
 
-    async load() {
+    async load(current = () => !this.destroyed) {
+      const alreadyRead = new Set(this.comms.filter(c => c.is_read).map(c => c.id));
       const r = await apiFetch(`/exercises/${exerciseId}/communications`);
-      if (r && r.ok) this.comms = await r.json();
+      if (!r?.ok) return;
+      const comms = await r.json();
+      if (!current()) return;
+      // A read can commit while the list is in flight. Keep only those new
+      // receipts, never a row or other fields missing from the server snapshot.
+      const receipts = new Map();
+      for (const c of this.comms) {
+        if (c.is_read && c.read_at && !alreadyRead.has(c.id)) receipts.set(c.id, c.read_at);
+      }
+      for (const c of comms) {
+        if (!c.is_read && receipts.has(c.id)) {
+          c.is_read = true;
+          c.read_at = receipts.get(c.id);
+        }
+      }
+      this.comms = comms;
+      if (this.selected) this.selected = comms.find(c => c.id === this.selected.id) || null;
     },
 
     async open(c) {
@@ -221,6 +240,7 @@ document.addEventListener('alpine:init', () => {
       // Cookie-authenticated socket (#68) — shared lifecycle in app.js.
       DT.connectExerciseWs(exerciseId, this, {
         viewParams: true,
+        onOpen: current => this.load(current),
         onMessage: (msg) => {
           if (msg.type === 'communication_received') {
             this.upsertComm(msg.payload);
@@ -232,15 +252,7 @@ document.addEventListener('alpine:init', () => {
 
     destroy() {
       this.destroyed = true;
-      if (this.pingInterval) clearInterval(this.pingInterval);
-      if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-      this.pingInterval = null;
-      this.reconnectTimeout = null;
-      if (this.ws) {
-        this.ws.onclose = null;
-        this.ws.close();
-        this.ws = null;
-      }
+      this.disconnectWs?.();
     },
 
     commListMeta(comm) {

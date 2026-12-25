@@ -234,7 +234,11 @@ async def deliver_triggered_comm(
     from app.services.scenario_service import definition_for_exercise, get_inject_node
 
     async with AsyncSession(engine_for_session(), expire_on_commit=False) as session:
-        exercise = await session.get(Exercise, exercise_id)
+        # Resume may have counted this job as waiting just before it was claimed.
+        # Wait for that transaction or we could see paused and lose the only delivery.
+        exercise = await session.get(
+            Exercise, exercise_id, with_for_update=True, populate_existing=True
+        )
         inject = await session.get(Inject, inject_id)
         if exercise is None or inject is None or exercise.state != ExerciseState.active:
             return

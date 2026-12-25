@@ -208,6 +208,37 @@ async def test_a_dead_connection_returns_control_to_the_reconnect_loop(monkeypat
         await listener._hold_open()
 
 
+async def test_stalled_keepalive_closes_connection_and_retries(monkeypatch):
+    listener = Listener()
+    listener.register(pg_bus.CHANNEL_EVENTS, lambda d: _append([], d))
+    first, second = _FakeConnection(), _FakeConnection()
+    driver = _FakeAsyncpg(first)
+    monkeypatch.setattr(pg_listener, "asyncpg", driver)
+    monkeypatch.setattr(pg_listener, "_KEEPALIVE_SECONDS", 0)
+    monkeypatch.setattr(pg_listener, "_PROBE_TIMEOUT_SECONDS", 0.01)
+    probed = asyncio.Event()
+
+    async def stall(_sql):
+        probed.set()
+        await asyncio.Event().wait()
+
+    async def retry(_delay):
+        assert probed.is_set() and first.closed and not listener.is_connected
+        driver._connection = second
+
+    async def reconnected():
+        if listener._connection is second:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(first, "execute", stall)
+    monkeypatch.setattr(listener, "_sleep_before_retry", retry)
+    listener.on_reconnect(pg_bus.CHANNEL_EVENTS, reconnected)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(listener._maintain_connection(), timeout=1)
+    assert second.channels == [pg_bus.CHANNEL_EVENTS]
+    await listener._close_connection()
+
+
 async def test_stop_closes_the_connection_and_clears_the_tasks(monkeypatch):
     listener = Listener()
     listener.register(pg_bus.CHANNEL_CONFIG, lambda d: _append([], d))

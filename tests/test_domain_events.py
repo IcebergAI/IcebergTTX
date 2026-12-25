@@ -67,7 +67,7 @@ async def test_dispatch_before_commit_sends_nothing(session: AsyncSession, monke
 async def test_rollback_discards_and_a_later_commit_cannot_resurrect(
     session: AsyncSession, monkeypatch
 ):
-    """The session-reuse hazard, and the reason after_soft_rollback is load-bearing.
+    """The session-reuse hazard, and the reason rollback cleanup is load-bearing.
 
     A request session is reused across several units of work. Without the discard, an
     event stranded by a rolled-back one is still sitting in `pending` when the *next*
@@ -91,6 +91,66 @@ async def test_rollback_discards_and_a_later_commit_cannot_resurrect(
     await de.dispatch(session)
 
     assert [ev.exercise_id for ev in seen] == [222], "the rolled-back event was resurrected"
+
+
+async def test_savepoint_release_waits_for_root_commit(session: AsyncSession, monkeypatch):
+    seen, published = [], []
+    monkeypatch.setitem(de._subscribers, de.SummaryGenerated, [_collect(seen)])
+    encode = de.pg_bus.encode
+
+    def capture(descriptor):
+        published.append(de.from_descriptor(descriptor))
+        return encode(descriptor)
+
+    monkeypatch.setattr(de.pg_bus, "encode", capture)
+    session.add(_user("outer@x.test"))
+    de.record(session, _ev(1))
+    async with session.begin_nested():
+        session.add(_user("inner@x.test"))
+        de.record(session, _ev(2))
+    await de.dispatch(session)
+    assert not seen and not published
+    de.record(session, _ev(3))
+    await session.commit()
+    await de.dispatch(session)
+    assert published == seen == [_ev(1), _ev(2), _ev(3)]
+
+
+async def test_savepoint_rollback_keeps_outer_and_discards_released_child(
+    session: AsyncSession, monkeypatch
+):
+    seen = []
+    monkeypatch.setitem(de._subscribers, de.SummaryGenerated, [_collect(seen)])
+    session.add(_user("parent@x.test"))
+    de.record(session, _ev(1))
+    nested = await session.begin_nested()
+    de.record(session, _ev(2))
+    async with session.begin_nested():
+        de.record(session, _ev(3))
+    await nested.rollback()
+    assert de.buffer_for(session).pending == [_ev(1)]
+    de.record(session, _ev(4))
+    await session.commit()
+    await de.dispatch(session)
+    assert seen == [_ev(1), _ev(4)]
+
+
+async def test_root_rollback_after_release_preserves_only_earlier_commit(
+    session: AsyncSession, monkeypatch
+):
+    seen = []
+    monkeypatch.setitem(de._subscribers, de.SummaryGenerated, [_collect(seen)])
+    session.add(_user("committed@x.test"))
+    de.record(session, _ev(1))
+    await session.commit()
+    session.add(_user("doomed@x.test"))
+    de.record(session, _ev(2))
+    async with session.begin_nested():
+        de.record(session, _ev(3))
+    await session.rollback()
+    await session.commit()
+    await de.dispatch(session)
+    assert seen == [_ev(1)]
 
 
 async def test_a_failing_subscriber_neither_propagates_nor_blocks_its_siblings(

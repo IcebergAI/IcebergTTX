@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.models.communication import CommDirection
 from app.models.exercise import ExerciseState, SnapshotProvenance
@@ -218,6 +218,8 @@ class InjectPublic(BaseModel):
     resolution_reason: str | None = None
     # Scheduled release offset in minutes from exercise start (#116); None = manual-only.
     release_offset_minutes: int | None = None
+    # Facilitators distinguish launch configuration from runtime additions.
+    created_during_run: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     attachment: dict[str, Any] | None = None
     # Present only when the scenario node is resolved (a session was available).
     options: list[dict[str, Any]] | None = None
