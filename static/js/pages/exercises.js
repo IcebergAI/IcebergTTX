@@ -1,6 +1,13 @@
 // Exercise page components — registered via Alpine.data (strict CSP, #77).
 
 document.addEventListener('alpine:init', () => {
+  // Resolve bodies before checking socket ownership, so no late JSON parse
+  // can overwrite a frame received while the reads were in flight.
+  async function snapshot(path) {
+    const r = await apiFetch(path);
+    return { status: r?.status, data: await readJson(r) };
+  }
+
   Alpine.data('exerciseList', (showCreate = false) => ({
     ...DT.uiHelpers,
     ...DT.dialogHelpers,
@@ -104,6 +111,7 @@ document.addEventListener('alpine:init', () => {
     submitting: {},
     commentSubmitting: {},
     submitted: {},
+    teamResolved: {},
     responseErrors: {},
     commentErrors: {},
     ws: null,
@@ -122,51 +130,69 @@ document.addEventListener('alpine:init', () => {
       return secs == null ? '—' : this.fmtClock(secs);
     },
     get currentBriefId() {
-      const current = this.injects.find(inj => inj.state === 'released' && !this.submitted[inj.id]);
+      const current = this.injects.find(inj =>
+        inj.state === 'released' && !this.submitted[inj.id] && !this.teamResolved[inj.id]
+      );
       return current ? current.id : null;
     },
 
     async init() {
-      const [me, er, ir, rr, cr] = await Promise.all([
-        apiFetch('/auth/me'),
-        apiFetch(`/exercises/${exerciseId}`),
-        apiFetch(`/exercises/${exerciseId}/injects`),
-        apiFetch(`/exercises/${exerciseId}/responses`),
-        apiFetch(`/exercises/${exerciseId}/inject-comments`),
-      ]);
-      if (me && me.ok) { const d = await me.json(); this.role = d.role; }
-      if (er && er.ok) {
-        this.exercise = await er.json();
-      } else {
-        // The page itself is shell-only and the data API scopes access — but a
-        // non-member used to get a permanently blank page here: no exercise, no
-        // spinner, no error, while a WS connect was still attempted (#269).
-        this.loadError = er && er.status === 403
-          ? 'You are not a member of this exercise. Ask the facilitator to enrol you.'
-          : 'This exercise could not be loaded. It may have been deleted.';
-        this.loading = false;
-        return;
-      }
-      if (rr && rr.ok) {
-        const responses = await rr.json();
-        this.submitted = Object.fromEntries(responses.map(r => [r.inject_id, true]));
-      }
-      if (cr && cr.ok) this.comments = await cr.json();
-      if (ir && ir.ok) {
-        const all = await ir.json();
-        for (const inj of all.filter(i => i.state === 'released' || i.state === 'resolved')) {
-          await this._enrichAndAdd(inj);
-        }
-      }
-      if (this.destroyed) return;
-      this.loading = false;
+      await this.load();
+      if (this.destroyed || !this.exercise) return;
       this._nowMs = Date.now();
       this.clockInterval = setInterval(() => { this._nowMs = Date.now(); }, 1000);
       this.connectWs();
     },
 
+    async load(current = () => !this.destroyed) {
+      const submitted = this.submitted;
+      const [me, er, ir, rr, cr] = await Promise.all([
+        snapshot('/auth/me'),
+        snapshot(`/exercises/${exerciseId}`),
+        snapshot(`/exercises/${exerciseId}/injects`),
+        snapshot(`/exercises/${exerciseId}/responses`),
+        snapshot(`/exercises/${exerciseId}/inject-comments`),
+      ]);
+      if (!current()) return;
+      this.loading = false;
+      if (!er.data) {
+        if (this.exercise) return;
+        this.loadError = er.status === 403
+          ? 'You are not a member of this exercise. Ask the facilitator to enrol you.'
+          : 'This exercise could not be loaded. It may have been deleted.';
+        return;
+      }
+      if (me.data) this.role = me.data.role;
+      this.exercise = er.data;
+      if (rr.data) {
+        // A POST may have succeeded while the GET was pending.
+        const fresh = Object.fromEntries(rr.data.map(r => [r.inject_id, true]));
+        this.submitted = submitted === this.submitted ? fresh : { ...fresh, ...this.submitted };
+      }
+      if (cr.data) this.comments = cr.data;
+      if (ir.data) {
+        this.injects = ir.data
+          .filter(i => i.state === 'released' || i.state === 'resolved')
+          .map(i => ({ ...i, _options: i.options || [] }));
+        this.sortInjects();
+      }
+      await this.refreshTeamResolutions(current);
+    },
+
     get exId() {
       return this.exercise ? this.padId(this.exercise.id, 3) : '';
+    },
+
+    async refreshTeamResolutions(current = () => !this.destroyed) {
+      // Only participant progression is scoped to a single enrolment context.
+      if (this.role !== 'participant' || this.destroyed) return;
+      const r = await apiFetch(`/exercises/${exerciseId}/progression`);
+      const progress = await readJson(r);
+      if (!current()) return;
+      // Completion is final. A late GET cannot undo a newer socket notification.
+      for (const row of progress?.resolutions || []) {
+        if (row.state === 'resolved') this.teamResolved[row.inject_id] = true;
+      }
     },
 
     async _enrichAndAdd(inj) {
@@ -201,7 +227,9 @@ document.addEventListener('alpine:init', () => {
 
     briefLabel(inj) {
       if (this.isCurrentBrief(inj)) return 'Current brief';
-      if (this.submitted[inj.id] || inj.state === 'resolved') return 'Completed brief';
+      if (this.submitted[inj.id] || inj.state === 'resolved' || this.teamResolved[inj.id]) {
+        return 'Completed brief';
+      }
       return 'Later brief';
     },
 
@@ -243,10 +271,14 @@ document.addEventListener('alpine:init', () => {
     connectWs() {
       // Cookie-authenticated socket (#68) — shared lifecycle in app.js.
       DT.connectExerciseWs(exerciseId, this, {
+        onOpen: current => this.load(current),
         viewParams: true,
         onMessage: async (msg) => {
           if (msg.type === 'inject_released') {
             await this._enrichAndAdd(msg.payload);
+          }
+          if (msg.type === 'brief_resolved') {
+            this.teamResolved[msg.payload.inject_id] = true;
           }
           if (msg.type === 'exercise_state_change') {
             this.exercise = {
@@ -266,16 +298,8 @@ document.addEventListener('alpine:init', () => {
     destroy() {
       this.destroyed = true;
       if (this.clockInterval) clearInterval(this.clockInterval);
-      if (this.pingInterval) clearInterval(this.pingInterval);
-      if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
       this.clockInterval = null;
-      this.pingInterval = null;
-      this.reconnectTimeout = null;
-      if (this.ws) {
-        this.ws.onclose = null;
-        this.ws.close();
-        this.ws = null;
-      }
+      this.disconnectWs?.();
     },
 
     async submitResponse(inj) {
@@ -306,6 +330,10 @@ document.addEventListener('alpine:init', () => {
       if (r && r.status === 409 && message.toLowerCase().includes('already submitted')) {
         this.submitted = { ...this.submitted, [inj.id]: true };
         return;
+      }
+      if (r?.status === 409) {
+        await this.refreshTeamResolutions();
+        if (this.teamResolved[inj.id]) return;
       }
       this.responseErrors = { ...this.responseErrors, [inj.id]: message };
     },
@@ -634,43 +662,42 @@ document.addEventListener('alpine:init', () => {
       if (!this.destroyed) this.connectWs();
     },
 
-    async load() {
+    async load(current = () => !this.destroyed) {
       const [er, mr, ir, rr, cr, sir, ur, pr] = await Promise.all([
-        apiFetch(`/exercises/${exerciseId}`),
-        apiFetch(`/exercises/${exerciseId}/members`),
-        apiFetch(`/exercises/${exerciseId}/injects`),
-        apiFetch(`/exercises/${exerciseId}/responses`),
-        apiFetch(`/exercises/${exerciseId}/inject-comments`),
-        apiFetch(`/exercises/${exerciseId}/suggested-injects`),
-        apiFetch('/users'),
-        apiFetch(`/exercises/${exerciseId}/progression`),
+        snapshot(`/exercises/${exerciseId}`),
+        snapshot(`/exercises/${exerciseId}/members`),
+        snapshot(`/exercises/${exerciseId}/injects`),
+        snapshot(`/exercises/${exerciseId}/responses`),
+        snapshot(`/exercises/${exerciseId}/inject-comments`),
+        snapshot(`/exercises/${exerciseId}/suggested-injects`),
+        snapshot('/users'),
+        snapshot(`/exercises/${exerciseId}/progression`),
       ]);
-      if (er && er.ok) this.exercise = await er.json();
-      if (mr && mr.ok) this.members = await mr.json();
-      if (ir && ir.ok) this.injects = await ir.json();
-      if (rr && rr.ok) {
-        const rows = await rr.json();
-        this.responses = rows.map(r => ({
+      if (!current()) return;
+      if (er.data) this.exercise = er.data;
+      if (mr.data) this.members = mr.data;
+      if (ir.data) this.injects = ir.data;
+      if (rr.data) {
+        this.responses = rr.data.map(r => ({
           ...r,
           _next_inject_ids: r.next_inject_ids || [],
           _next_injects: r.next_injects || [],
         }));
       }
-      if (cr && cr.ok) this.comments = await cr.json();
-      if (sir && sir.ok) this.suggestedInjects = await sir.json();
-      if (ur && ur.ok) this.allUsers = await ur.json();
-      if (pr && pr.ok) this.progression = await pr.json();
-      if (this.destroyed) return;
+      if (cr.data) this.comments = cr.data;
+      if (sir.data) this.suggestedInjects = sir.data;
+      if (ur.data) this.allUsers = ur.data;
+      if (pr.data) this.progression = pr.data;
       if (this.exercise?.scenario_id) {
-        const sr = await apiFetch(`/scenarios/${this.exercise.scenario_id}`);
-        if (sr && sr.ok) {
-          const sc = await sr.json();
+        const { data: sc } = await snapshot(`/scenarios/${this.exercise.scenario_id}`);
+        if (!current()) return;
+        if (sc) {
           this.nodeMap = Object.fromEntries((sc.definition?.injects || []).map(n => [n.id, n]));
           this.groupDefs = sc.definition?.participant_teams || [];
         }
       }
       this.loading = false;
-      this._startClock();
+      if (!this.clockInterval) this._startClock();
     },
 
     // One 1s tick drives both the pause-aware exercise clock and every scheduled-inject
@@ -686,6 +713,17 @@ document.addEventListener('alpine:init', () => {
       // Cookie-authenticated socket (#68) — shared lifecycle in app.js. The
       // console is always the real facilitator view, so no view-preview params.
       DT.connectExerciseWs(exerciseId, this, {
+        onOpen: async current => {
+          await this.load(current);
+          // The list carries only assessment IDs. Fetch missing details serially
+          // so reconnecting to a busy exercise doesn't fan out a burst of GETs.
+          for (const row of this.responses) {
+            if (!current()) return;
+            if (!row.assessment_id || this.assessments[row.id]?.id === row.assessment_id) continue;
+            const { data } = await snapshot(`/exercises/${exerciseId}/responses/${row.id}/assessment`);
+            if (current() && data) this.assessments[row.id] = data;
+          }
+        },
         onMessage: (msg) => {
           if (msg.type === 'inject_released') {
             const idx = this.injects.findIndex(i => i.id === msg.payload.id);
@@ -698,7 +736,9 @@ document.addEventListener('alpine:init', () => {
               _next_inject_ids: msg.payload.next_inject_ids || [],
               _next_injects: msg.payload.next_injects || [],
             };
-            this.responses.unshift(r);
+            if (!this.responses.some(row => row.id === r.id)) this.responses.unshift(r);
+            const inject = this.injectById(r.inject_id);
+            if (inject && msg.payload.inject_state === 'resolved') inject.state = 'resolved';
             if (msg.payload.progression) this.progression = msg.payload.progression;
           }
           if (msg.type === 'inject_updated') {
@@ -722,7 +762,9 @@ document.addEventListener('alpine:init', () => {
             this.assessments = { ...this.assessments };
           }
           if (msg.type === 'inject_suggested') {
-            this.suggestedInjects.unshift(msg.payload);
+            if (!this.suggestedInjects.some(row => row.id === msg.payload.id)) {
+              this.suggestedInjects.unshift(msg.payload);
+            }
           }
         },
       });
@@ -736,16 +778,8 @@ document.addEventListener('alpine:init', () => {
       this.mobileMediaQuery = null;
       this.mobileMediaListener = null;
       if (this.clockInterval) clearInterval(this.clockInterval);
-      if (this.pingInterval) clearInterval(this.pingInterval);
-      if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
       this.clockInterval = null;
-      this.pingInterval = null;
-      this.reconnectTimeout = null;
-      if (this.ws) {
-        this.ws.onclose = null;
-        this.ws.close();
-        this.ws = null;
-      }
+      this.disconnectWs?.();
     },
 
     async transition(action) {

@@ -7,6 +7,7 @@ Add --headed to watch the browser.
 import json
 import os
 import re
+from contextlib import closing
 
 import pytest
 
@@ -874,6 +875,62 @@ def test_facilitator_releases_inject_visible_to_participant(page: Page, browser:
     # The released inject should be visible (loaded on page init)
     expect(p.locator("body")).to_contain_text("Initial Alert", timeout=6000)
     ctx.close()
+
+
+@pytest.mark.parametrize("offline", [False, True], ids=["live", "reconnect"])
+def test_teammate_advances_after_first_response(page: Page, browser: Browser, offline: bool):
+    """A second team member can answer the next brief without reloading (#347, #348)."""
+    login_facilitator(page)
+    exercise_id = _make_exercise(page, _make_scenario(page))
+    path = f"/exercises/{exercise_id}"
+    email = f"teammate-{exercise_id}@deep.test"
+    registered = api_post(page, "/auth/register", {
+        "email": email, "display_name": "Test teammate", "team": "it_ops",
+        "password": "password1234",
+    })
+    assert registered.status == 201, registered.text()
+    _enrol_participant(page, exercise_id)
+    _enrol_participant(page, exercise_id, email)
+    assert api_post(page, f"{path}/start").ok
+    ids = {i["scenario_node_id"]: i["id"] for i in api_get(page, f"{path}/injects").json()}
+    first, second = ids["inject_01"], ids["inject_02"]
+    assert api_post(page, f"{path}/injects/{first}/release").ok
+
+    with (
+        closing(browser.new_context()) as sender_ctx,
+        closing(browser.new_context()) as peer_ctx,
+    ):
+        sender, peer = sender_ctx.new_page(), peer_ctx.new_page()
+        login_participant(sender)
+        login(peer, email)
+        for view in (sender, peer):
+            view.goto(f"{BASE}{path}/participate")
+            expect(view.get_by_text("Connected", exact=True)).to_be_visible()
+            expect(view.locator(f"#resp_{first}")).to_be_editable()
+
+        if offline:
+            peer_ctx.set_offline(True)
+            # Offline emulation can leave an established WebSocket open.
+            peer.locator('[x-data^="participantView"]').evaluate(
+                "el => el._x_dataStack[0].ws?.close()"
+            )
+            expect(peer.get_by_text("Disconnected", exact=True)).to_be_visible()
+
+        sender.get_by_role("radio", name="Isolate").check()
+        sender.locator(f"#resp_{first}").fill("Review the initial alert.")
+        sender.get_by_role("button", name="Submit response").click()
+        expect(sender.get_by_text("You submitted a response")).to_be_visible()
+        if not offline:
+            expect(peer.locator(f"#resp_{first}")).to_have_count(0)
+        assert api_post(page, f"{path}/injects/{second}/release").ok
+        if offline:
+            expect(peer.locator(f"#resp_{second}")).to_have_count(0)
+            peer_ctx.set_offline(False)
+            expect(peer.get_by_text("Connected", exact=True)).to_be_visible(timeout=12000)
+
+        expect(peer.locator(f"#resp_{second}")).to_be_editable()
+        expect(peer.locator(f"#resp_{first}")).to_have_count(0)
+        expect(peer.get_by_text("You submitted a response")).to_have_count(0)
 
 
 # ── Communications ────────────────────────────────────────────────────────────

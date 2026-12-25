@@ -29,6 +29,7 @@ def test_detached_pages_do_not_restart_live_resources():
             let resume;
             const pending = new Promise(resolve => { resume = resolve; });
             global.apiFetch = () => pending;
+            global.readJson = response => response.json();
             const page = pages[name](1);
             connections = 0;
             const loading = page[action]();

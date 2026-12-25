@@ -97,3 +97,72 @@ def test_participant_client_enforces_response_matrix_and_submits_option_only_pay
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_team_completion_advances_the_form_live_and_after_reload():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required to exercise the participant response component")
+
+    script = """
+        const assert = require('node:assert/strict');
+        const components = {};
+        global.document = { addEventListener: (_, fn) => fn() };
+        global.Alpine = { data: (name, factory) => { components[name] = factory; } };
+        global.DT = { uiHelpers: {}, connectExerciseWs: (_, page, handlers) => {
+          page.receive = handlers.onMessage;
+        }};
+        global.readJson = r => r.json();
+        global.setInterval = () => null;
+        let resolved = false;
+        global.apiFetch = async (url, options) => {
+          if (options?.method === 'POST') {
+            return {ok: false, status: 409, json: async () => ({detail: 'Brief closed'})};
+          }
+          const values = {
+            me: {role: 'participant'}, 42: {state: 'active'}, responses: [],
+            'inject-comments': [],
+            injects: [1, 2].map(id => ({id, state: 'released', sequence_order: id})),
+            progression: {resolutions: [
+              {inject_id: 1, state: resolved ? 'resolved' : 'released'},
+              {inject_id: 2, state: 'released'},
+            ]},
+          };
+          return {ok: true, json: async () => values[url.split('/').pop()]};
+        };
+        require('./static/js/pages/exercises.js');
+        async function open() {
+          const view = components.participantView(42);
+          await view.init();
+          return view;
+        }
+        (async () => {
+          const live = await open();
+          const stale = await open();
+          assert.equal(live.currentBriefId, 1);
+          await live.receive({type: 'brief_resolved', payload: {inject_id: 1}});
+          assert.equal(live.currentBriefId, 2);
+          assert.equal(live.briefLabel(live.injects[0]), 'Completed brief');
+          assert.deepEqual(live.submitted, {});
+          await live.refreshTeamResolutions();
+          assert.equal(live.currentBriefId, 2);
+          resolved = true;
+          const reloaded = await open();
+          assert.equal(reloaded.currentBriefId, 2);
+          assert.deepEqual(reloaded.submitted, {});
+          stale.freeText[1] = 'Late attempt';
+          await stale.submitResponse(stale.injects[0]);
+          assert.equal(stale.currentBriefId, 2);
+          assert.deepEqual(stale.submitted, {});
+
+          const consoleView = components.facilitatorConsole(42);
+          consoleView.injects = [{id: 1, state: 'released'}];
+          consoleView.connectWs();
+          for (const state of ['released', 'resolved']) {
+            consoleView.receive({type: 'response_submitted', payload: {
+              response: {inject_id: 1}, inject_state: state,
+            }});
+            assert.equal(consoleView.injects[0].state, state);
+          }
+        })().catch(err => { console.error(err); process.exitCode = 1; });
+    """
+    subprocess.run(["node", "-e", script], cwd=REPO_ROOT, check=True)

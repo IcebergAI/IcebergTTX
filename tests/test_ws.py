@@ -615,3 +615,80 @@ async def test_ws_revoked_token_rejected(
     with pytest.raises(WebSocketDisconnect):
         async with aconnect_ws(_ws_url(active_exercise.id, stale), client) as ws:
             await asyncio.wait_for(ws.receive_json(), timeout=5)
+
+
+async def test_shared_brief_resolution_reaches_only_the_answering_context(
+    client: AsyncClient,
+    session: AsyncSession,
+    active_exercise: Exercise,
+    facilitator_token: str,
+    participant_token: str,
+    participant: User,
+):
+    from app.services.exercise_service import enrol_member
+
+    async def enrol(name, group, role=UserRole.participant):
+        user = User(
+            email=f"{name}@example.com", display_name=name,
+            hashed_password=participant.hashed_password, role=role,
+        )
+        session.add(user)
+        await session.flush()
+        await enrol_member(session, exercise=active_exercise, user_id=user.id, group_id=group)
+        return create_access_token(subject=user.email, role=user.role.value)
+
+    teammate = await enrol("teammate", "it_ops")
+    legal = await enrol("legal", "legal")
+    observer = await enrol("watcher", "it_ops", UserRole.observer)
+    exercise_id = active_exercise.id
+    base = f"/api/exercises/{exercise_id}"
+
+    def auth(token):
+        return {"Authorization": f"Bearer {token}"}
+
+    created = await client.post(
+        f"{base}/injects", headers=auth(facilitator_token),
+        json={"title": "All teams", "content": "State the next step."},
+    )
+    assert created.status_code == 201
+    inject_id = created.json()["id"]
+    released = await client.post(
+        f"{base}/injects/{inject_id}/release", headers=auth(facilitator_token)
+    )
+    assert released.status_code == 200
+
+    async with (
+        aconnect_ws(_ws_url(exercise_id, teammate), client) as same_ws,
+        aconnect_ws(_ws_url(exercise_id, legal), client) as other_ws,
+        aconnect_ws(_ws_url(exercise_id, observer), client) as observer_ws,
+        aconnect_ws(_ws_url(exercise_id, facilitator_token), client) as facilitator_ws,
+    ):
+        for token, ws, expected_state in [
+            (participant_token, same_ws, "released"), (legal, other_ws, "resolved")
+        ]:
+            result = await client.post(
+                f"{base}/responses", headers=auth(token),
+                json={"inject_id": inject_id, "content": "Private team answer"},
+            )
+            assert result.status_code == 201
+            frame = await asyncio.wait_for(facilitator_ws.receive_json(), timeout=5)
+            assert frame["type"] == "response_submitted"
+            assert frame["payload"]["inject_state"] == expected_state
+            frame = await asyncio.wait_for(ws.receive_json(), timeout=5)
+            assert frame["type"] == "brief_resolved"
+            assert frame["payload"] == {"inject_id": inject_id}
+            if token == participant_token:
+                # Reload while the shared inject is still globally released.
+                assert (await client.get(f"{base}/responses", headers=auth(teammate))).json() == []
+                for viewer, state in [(teammate, "resolved"), (legal, "released")]:
+                    snapshot = await client.get(f"{base}/progression", headers=auth(viewer))
+                    rows = snapshot.json()["resolutions"]
+                    assert [(r["inject_id"], r["state"]) for r in rows] == [(inject_id, state)]
+
+        # A following committed event is a deterministic queue boundary: each
+        # participant gets one notification, the observer gets neither.
+        pause = await client.post(f"{base}/pause", headers=auth(facilitator_token))
+        assert pause.status_code == 200
+        for ws in (same_ws, other_ws, observer_ws, facilitator_ws):
+            frame = await asyncio.wait_for(ws.receive_json(), timeout=5)
+            assert frame["type"] == "exercise_state_change"

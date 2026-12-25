@@ -29,28 +29,43 @@ document.addEventListener('alpine:init', () => {
       if (!this.destroyed) this.connectWs();
     },
 
-    async load() {
+    async load(current = () => !this.destroyed) {
+      const previous = this.summary;
       const [rr, sr] = await Promise.all([
         apiFetch(`/exercises/${exerciseId}/report`),
         apiFetch(`/exercises/${exerciseId}/report/summary`),
       ]);
-      if (rr && rr.ok) this.report = await rr.json();
-      else this.error = 'Could not load the report.';
-      if (sr && sr.ok) {
-        const s = await sr.json();
-        this.available = s.available;
-        this.summary = s.summary;
-        this.summaryText = s.summary ? s.summary.summary_text : '';
+      const report = rr?.ok ? await rr.json() : null;
+      const state = sr?.ok ? await sr.json() : null;
+      if (!current()) return;
+      if (report) {
+        if (!this.report) this.error = '';
+        this.report = report;
+      } else if (!this.report) this.error = 'Could not load the report.';
+      if (state && this.summary === previous) {
+        this.available = state.available;
+        this.applySummary(state.summary);
       }
       this.loading = false;
     },
 
+    applySummary(summary) {
+      // Keep edits made before or during reconnect, including a cleared draft.
+      if (this.summaryText === (this.summary?.summary_text ?? '')) {
+        this.summaryText = summary?.summary_text ?? '';
+      }
+      if (summary && summary.generated_at !== this.summary?.generated_at) {
+        this.summaryDrafting = false;
+      }
+      this.summary = summary;
+    },
+
     connectWs() {
       DT.connectExerciseWs(exerciseId, this, {
+        onOpen: current => this.load(current),
         onMessage: (msg) => {
           if (msg.type === 'summary_ready') {
-            this.summary = msg.payload;
-            this.summaryText = msg.payload.summary_text;
+            this.applySummary(msg.payload);
             this.summaryDrafting = false;
           }
         },
@@ -129,13 +144,7 @@ document.addEventListener('alpine:init', () => {
     destroy() {
       this.destroyed = true;
       clearTimeout(this.summarySavedTimeout);
-      if (this.ws) {
-        this.ws.onclose = null;
-        try { this.ws.close(); } catch { /* noop */ }
-        this.ws = null;
-      }
-      if (this.pingInterval) clearInterval(this.pingInterval);
-      if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+      this.disconnectWs?.();
     },
   }));
 });

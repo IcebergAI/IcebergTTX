@@ -19,8 +19,8 @@ taking the subscription down with it.
 Delivery is at-most-once. Notifications published while this replica was disconnected
 are gone — nothing replays them. Anything that cannot tolerate that registers an
 ``on_reconnect`` hook and re-reads authoritative state instead, which is what config
-invalidation does; WebSocket frames simply rely on clients refetching after their own
-reconnect.
+invalidation does. The WebSocket relay asks local clients to reconnect and refetch
+after a gap in the subscription.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ _BACKOFF_MAX_SECONDS = 30.0
 # will happily drop an idle socket without telling either end. Probe periodically so a
 # dead connection is discovered in bounded time rather than at the next publication.
 _KEEPALIVE_SECONDS = 30.0
+_PROBE_TIMEOUT_SECONDS = 5.0
 # Far above the real rate (a busy exercise produces tens of messages a minute). Reaching
 # this means the consumer is wedged, so say so rather than growing without bound.
 _QUEUE_MAXSIZE = 1000
@@ -169,7 +170,8 @@ class Listener:
             # Raises if the connection has gone away, which returns control to the
             # reconnect loop. asyncpg notices some drops on its own; this notices the
             # rest (silently dropped sockets) without waiting for a publication.
-            await self._connection.execute("SELECT 1")
+            async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
+                await self._connection.execute("SELECT 1")
 
     async def _close_connection(self) -> None:
         connection, self._connection = self._connection, None

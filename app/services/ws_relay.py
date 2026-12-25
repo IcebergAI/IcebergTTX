@@ -90,5 +90,18 @@ def install() -> None:
         return
     _installed = True
     from app.services.pg_listener import listener
+    from app.services.ws_manager import manager
+
+    # Hooks also run on the initial subscription. Only a subsequent connection
+    # represents a gap in an established event stream.
+    subscribed = False
+
+    async def on_bus_connected() -> None:
+        nonlocal subscribed
+        if not subscribed:
+            subscribed = True
+            return
+        await manager.reconnect_all()
 
     listener.register(pg_bus.CHANNEL_EVENTS, handle)
+    listener.on_reconnect(pg_bus.CHANNEL_EVENTS, on_bus_connected)
