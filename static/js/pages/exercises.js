@@ -416,6 +416,9 @@ document.addEventListener('alpine:init', () => {
     newContent: '',
     newGroup: '',
     newAttachment: null,
+    newScenarioMinutes: '',
+    scenarioSaving: {},
+    scenarioErrors: {},
     showAddInject: false,
     showAddMember: false,
     showOpsPanel: false,
@@ -672,6 +675,39 @@ document.addEventListener('alpine:init', () => {
       return inj.state === 'pending' && this.exState !== 'completed' && !this.scheduleFrozen(inj);
     },
 
+    canEditScenarioTime(inj) {
+      return inj.created_during_run === true && inj.state === 'pending' &&
+        ['active', 'paused'].includes(this.exState);
+    },
+
+    async saveScenarioTime(inj, raw) {
+      if (!this.canEditScenarioTime(inj) || this.scenarioSaving[inj.id]) return;
+      const minutes = raw === '' ? null : Number(raw);
+      if (minutes !== null && (!Number.isInteger(minutes) || Math.abs(minutes) > 2147483647)) {
+        this.scenarioErrors[inj.id] = 'Enter whole minutes between -2147483647 and 2147483647.';
+        return;
+      }
+      this.scenarioSaving[inj.id] = true;
+      this.scenarioErrors[inj.id] = '';
+      try {
+        const r = await apiFetch(`/exercises/${exerciseId}/injects/${inj.id}/scenario-time`, {
+          method: 'PATCH',
+          body: JSON.stringify({ scenario_time_offset_minutes: minutes }),
+        });
+        if (!r?.ok) throw new Error('Scenario time update failed');
+        const updated = await r.json();
+        // A release or schedule change may have arrived while the save was in flight.
+        const current = this.injectById(inj.id);
+        if (current && current.state === 'pending') {
+          current.scenario_time_offset_minutes = updated.scenario_time_offset_minutes;
+        }
+      } catch {
+        this.scenarioErrors[inj.id] = 'Could not confirm scenario time. Refresh to check the current value.';
+      } finally {
+        this.scenarioSaving[inj.id] = false;
+      }
+    },
+
     async saveSchedule(inj) {
       const raw = this.scheduleDraft[inj.id];
       const minutes = Number(raw);
@@ -703,8 +739,12 @@ document.addEventListener('alpine:init', () => {
           return;
         }
         const updated = await r.json();
-        const idx = this.injects.findIndex(i => i.id === updated.id);
-        if (idx !== -1) this.injects[idx] = { ...this.injects[idx], ...updated };
+        const current = this.injectById(updated.id);
+        if (current && current.state === 'pending') {
+          // A delayed schedule response must not undo a newer scenario time.
+          if (updated.state === 'pending') current.release_offset_minutes = updated.release_offset_minutes;
+          else Object.assign(current, updated);
+        }
         this.scheduleDraft = { ...this.scheduleDraft, [inj.id]: '' };
       } catch {
         this.scheduleErrors[inj.id] = 'Could not confirm the schedule change. Refresh to check the current schedule.';
@@ -808,7 +848,12 @@ document.addEventListener('alpine:init', () => {
           }
           if (msg.type === 'inject_updated') {
             const idx = this.injects.findIndex(i => i.id === msg.payload.id);
-            if (idx !== -1) this.injects[idx] = { ...this.injects[idx], ...msg.payload };
+            // These are full facilitator frames. A cleared label is omitted on the wire.
+            if (idx !== -1) this.injects[idx] = {
+              ...this.injects[idx],
+              ...msg.payload,
+              scenario_time_offset_minutes: msg.payload.scenario_time_offset_minutes ?? null,
+            };
           }
           if (msg.type === 'inject_comment_created') {
             this.upsertComment(msg.payload);
@@ -889,6 +934,9 @@ document.addEventListener('alpine:init', () => {
       payload.append('content', this.newContent);
       payload.append('group_id', this.newGroup || '');
       payload.append('sequence_order', String(this.injects.length));
+      if (this.newScenarioMinutes !== '') {
+        payload.append('scenario_time_offset_minutes', String(Number(this.newScenarioMinutes)));
+      }
       if (this.newAttachment) payload.append('attachment', this.newAttachment);
       const r = await apiFetch(`/exercises/${exerciseId}/injects`, {
         method: 'POST',
@@ -896,6 +944,7 @@ document.addEventListener('alpine:init', () => {
       });
       if (r && r.ok) {
         this.upsertCreatedInject(await r.json());
+        this.newScenarioMinutes = '';
         this.newTitle = ''; this.newContent = ''; this.newGroup = ''; this.newAttachment = null;
         if (this.$refs.injectAttachment) this.$refs.injectAttachment.value = '';
       }

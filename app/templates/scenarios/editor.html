@@ -60,6 +60,12 @@
   .scenario-field.mono {
     font-size: 12.5px;
   }
+  .inject-timing {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr));
+    gap: 16px;
+  }
+  .inject-timing input { min-height: 40px; }
   .scenario-tabular {
     display: grid;
     grid-template-columns: minmax(110px, .8fr) minmax(0, 1.4fr) auto;
@@ -497,6 +503,45 @@
                         x-model="activeInject.content" rows="5"
                         class="scenario-field resize-none"
                         data-testid="inject-content"></textarea>
+            </div>
+
+            <div class="validation-card inject-timing">
+              <div>
+                <label :for="fieldId('inject-scenario-minutes', activeInject._key)"
+                       class="block smallcaps text-muted mb-1">Scenario minutes</label>
+                <input :id="fieldId('inject-scenario-minutes', activeInject._key)"
+                       type="text" placeholder="Optional" class="scenario-field mono"
+                       :value="scenarioMinutesInput(activeInject.scenario_time_offset_minutes)"
+                       @input="setMinutes('scenario_time_offset_minutes', $event.target.value)"
+                       :aria-invalid="!!scenarioMinutesError(activeInject)"
+                       aria-describedby="inject-scenario-help inject-scenario-preview"
+                       data-testid="inject-scenario-minutes" />
+                <p id="inject-scenario-help" class="text-[13px] text-muted mt-1">
+                  Story time from scenario start. Use negative minutes for backstory.
+                  This label never schedules a release.
+                </p>
+                <p id="inject-scenario-preview" data-testid="inject-scenario-preview"
+                   class="text-[13px] font-medium text-ink mt-1" role="status"
+                   x-text="scenarioMinutesError(activeInject) || scenarioPreview(activeInject)"></p>
+              </div>
+              <div>
+                <label :for="fieldId('inject-release-minutes', activeInject._key)"
+                       class="block smallcaps text-muted mb-1">Release minutes</label>
+                <input :id="fieldId('inject-release-minutes', activeInject._key)"
+                       type="text" inputmode="numeric" placeholder="Manual" class="scenario-field mono"
+                       :value="activeInject.release_at_minutes"
+                       @input="setMinutes('release_at_minutes', $event.target.value)"
+                       :aria-invalid="!!releaseMinutesError(activeInject)"
+                       aria-describedby="inject-release-help inject-release-preview"
+                       data-testid="inject-release-minutes" />
+                <p id="inject-release-help" class="text-[13px] text-muted mt-1">
+                  Elapsed exercise minutes, excluding pauses. Leave blank for manual release.
+                  Scheduled injects wait for their branch.
+                </p>
+                <p id="inject-release-preview" data-testid="inject-release-preview"
+                   class="text-[13px] font-medium text-ink mt-1" role="status"
+                   x-text="releaseMinutesError(activeInject) || releasePreview(activeInject)"></p>
+              </div>
             </div>
 
             <div class="validation-card">

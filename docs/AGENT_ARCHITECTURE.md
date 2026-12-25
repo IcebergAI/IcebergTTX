@@ -65,6 +65,7 @@ API-first architecture.
 - *Security & auth*: startup secret validation (#9), self-registration (#8), password policy (#13), token revocation (#14), admin password reset (#66), registration controls (#67), cookie security & CSRF (#10), security headers (#77), login brute-force (#11), trusted-proxy client IP (#36), WebSocket auth (#68), facilitator ownership scoping (#12).
 - *Observability & egress*: audit logging (#23), SIEM forwarding (#24), audit retention & token purge (#251), outbound proxy (#97), OIDC/SSO (#25), LLM providers (#26).
 - [Draft preparation (#314)](../PLAN.md#draft-preparation-314) covers roster reuse, scheduling, private notices and optional launch checks.
+- [Scenario time (#328)](../PLAN.md#scenario-time-328) covers fixed narrative offsets, snapshot compatibility and edits to pending runtime injects. Keep these labels independent of release timers and UTC event order.
 - *Features*: inject comment threads, group-scoped injects, file attachments (#39, #16), communications state guards (#40), role preview, dark mode, sample scenarios (#15).
 - *Deployment*: containerized deployment (Docker/Caddy/k8s, hardened non-root); release engineering (#73) — reproducible builds via `uv.lock`, GHCR image publish + SBOM/SLSA-provenance/cosign on tag push (`.github/workflows/release.yml`), SemVer (see [docs/RELEASING.md](RELEASING.md)). Version single source: `pyproject.toml` → `audit_service.APP_VERSION` via `importlib.metadata`.
 

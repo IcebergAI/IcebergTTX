@@ -222,6 +222,56 @@ def test_scenario_editor_preserves_branch_targets(page: Page):
     assert options[0]["next_inject_id"] == "inject_02"
 
 
+def test_scenario_time_survives_early_release(page: Page):
+    login_facilitator(page)
+    scenario_id = _make_scenario(page)
+    page.goto(f"{BASE}/scenarios/{scenario_id}/edit")
+    first = page.get_by_test_id("scenario-outline").get_by_text("Initial Alert")
+    first.click()
+    story = page.get_by_test_id("inject-scenario-minutes")
+    release = page.get_by_test_id("inject-release-minutes")
+    story.fill("180")
+    release.fill("20")
+    expect(page.get_by_test_id("inject-scenario-preview")).to_have_text("Scenario T+3h")
+    expect(page.get_by_test_id("inject-release-preview")).to_have_text("Auto-release at 20 min")
+    page.get_by_test_id("scenario-save-top").click()
+    expect(page.locator("#scenario-form-success")).to_have_text("Saved successfully.")
+    page.reload()
+    first.click()
+    expect(story).to_have_value("180")
+    expect(release).to_have_value("20")
+
+    exercise_id = _make_exercise(page, scenario_id)
+    _enrol_participant(page, exercise_id)
+    path = f"/exercises/{exercise_id}"
+    assert api_post(page, f"{path}/start").ok
+    page.goto(f"{BASE}{path}/facilitate")
+    row = page.get_by_test_id("facilitator-pane-injects").locator(".node").filter(
+        has_text="Initial Alert"
+    )
+    expect(row.get_by_title("Auto-releases at 20 min")).to_be_visible()
+    expect(row.get_by_text("Scenario T+3h", exact=True)).to_be_visible()
+    with page.expect_response(_api_url(f"{path}/injects/*/release")) as response:
+        row.get_by_role("button", name="Release", exact=True).click()
+    assert response.value.ok
+    live = response.value.json()
+    assert live["scenario_time_offset_minutes"] == 180
+    assert live["released_at"]
+    # Format the recorded release in the browser's locale, independent of the test host.
+    wall_time = page.evaluate(
+        "iso => new Date(iso).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})",
+        live["released_at"],
+    )
+    expect(row.get_by_text(f"live {wall_time}", exact=True)).to_be_visible()
+    expect(row.get_by_text("Scenario T+3h", exact=True)).to_be_visible()
+
+    login_participant(page)
+    page.goto(f"{BASE}{path}/participate")
+    brief = page.locator("article.briefing").filter(has_text="Initial Alert")
+    expect(brief.get_by_text("Scenario T+3h", exact=True)).to_be_visible()
+    expect(brief.get_by_text(wall_time)).to_be_visible()
+
+
 def test_scenario_editing_follows_the_first_revision(page: Page):
     login_facilitator(page)
     original = _make_scenario(page)
@@ -345,6 +395,9 @@ def test_scenario_builder_creates_structured_scenario(page: Page):
     page.get_by_test_id("inject-title").fill("Initial Alert")
     page.get_by_test_id("inject-content").fill("Service desk reports a suspicious outage.")
     page.get_by_test_id("inject-target-team").check()
+    # Enter each digit separately so re-rendering at -0 cannot silently drop the sign.
+    page.get_by_test_id("inject-scenario-minutes").press_sequentially("-05")
+    expect(page.get_by_test_id("inject-scenario-preview")).to_have_text("Scenario T-5m")
 
     page.get_by_test_id("scenario-outline").get_by_role("button", name="+ Add").click()
     page.get_by_test_id("inject-title").fill("Containment Decision")
@@ -373,6 +426,7 @@ def test_scenario_builder_creates_structured_scenario(page: Page):
     assert definition["injects"][0]["target_teams"] == ["it_ops"]
     assert definition["injects"][0]["options"][0]["next_inject_id"] == "inject_02"
     assert definition["injects"][0]["expected_actions"] == ["Notify the incident commander"]
+    assert definition["injects"][0]["scenario_time_offset_minutes"] == -5
 
 
 def test_scenario_editor_preserves_hidden_triggered_communications(page: Page):
@@ -635,6 +689,60 @@ def test_late_navigation_cannot_replace_back_destination(page: Page):
     )
     expect(page).to_have_url(f"{BASE}/dashboard")
     expect(page.locator(".crumb-leaf")).to_have_text("Command center")
+
+
+@pytest.mark.parametrize("width", [320, 390])
+def test_mobile_runtime_scenario_time_create_edit_and_clear(page: Page, width: int):
+    page.set_viewport_size({"width": width, "height": 844})
+    login_facilitator(page)
+    exercise_id = _make_exercise(page, _make_scenario(page))
+    path = f"/exercises/{exercise_id}"
+    page.goto(f"{BASE}{path}/facilitate")
+    page.get_by_role("button", name="Start", exact=True).click()
+    pane = page.get_by_test_id("facilitator-pane-injects")
+    pane.get_by_role("button", name="+ Ad-hoc inject").click()
+    pane.get_by_placeholder("Title…").fill("Earlier call")
+    pane.get_by_placeholder("Content…").fill("The caller left a message.")
+    pane.locator('[name="scenario_time_offset_minutes"]').fill("-65")
+    create_url = _api_url(f"{path}/injects")
+    with page.expect_response(
+        lambda r: r.url == create_url and r.request.method == "POST"
+    ) as created:
+        pane.get_by_role("button", name="Add", exact=True).click()
+    assert created.value.status == 201
+    inject = created.value.json()
+    assert inject["state"] == "pending" and inject["scenario_time_offset_minutes"] == -65
+    row = pane.locator(".node").filter(has_text="Earlier call")
+    expect(row.get_by_text("Scenario T-1h 05m", exact=True)).to_be_visible()
+    row.get_by_text("Edit scenario time", exact=True).click()
+    minutes = row.locator('[name="minutes"]')
+    expect(minutes).to_have_value("-65")
+    assert pane.evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    # A second facilitator tab can only learn about these edits from live frames.
+    observer = page.context.new_page()
+    observer.goto(f"{BASE}{path}/facilitate")
+    other = observer.get_by_test_id("facilitator-pane-injects").locator(".node").filter(
+        has_text="Earlier call"
+    )
+    expect(other.get_by_text("Scenario T-1h 05m", exact=True)).to_be_visible()
+    url = _api_url(f"{path}/injects/{inject['id']}/scenario-time")
+    for value in (0, None):
+        minutes.fill("" if value is None else str(value))
+        with page.expect_response(url) as saved:
+            row.get_by_role("button", name="Save", exact=True).click()
+        assert saved.value.ok
+        updated = saved.value.json()
+        assert updated.get("scenario_time_offset_minutes") == value
+        assert updated["release_offset_minutes"] is None
+        for view in (row, other):
+            if value is None:
+                expect(view).to_be_visible()
+                expect(view.get_by_text(re.compile(r"^Scenario T"))).to_have_count(0)
+            else:
+                expect(view.get_by_text("Scenario T+0m", exact=True)).to_be_visible()
+    observer.close()
 
 
 def test_facilitator_console_mobile_panes_are_reachable_without_overflow(page: Page):

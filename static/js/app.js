@@ -224,6 +224,14 @@ const uiHelpers = {
     if (!isoStr) return '—';
     return new Date(isoStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   },
+  fmtScenarioTime(minutes) {
+    if (!Number.isInteger(minutes)) return '';
+    const h = Math.floor(Math.abs(minutes) / 60), m = Math.abs(minutes) % 60;
+    const sign = minutes < 0 ? '-' : '+';
+    if (!h) return `T${sign}${m}m`;
+    const tail = m ? ' ' + String(m).padStart(2, '0') + 'm' : '';
+    return `T${sign}${h}h${tail}`;
+  },
   // Exercise clock (#116): whole seconds → H:MM:SS (drops the hours field under an hour).
   fmtClock(seconds) {
     if (seconds == null || Number.isNaN(seconds)) return '—';

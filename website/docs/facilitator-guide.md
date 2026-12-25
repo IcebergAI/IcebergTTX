@@ -103,6 +103,24 @@ the start, or **Clear** the schedule for manual release.
     guess how fast the room will move. See the
     [scheduled-release recipe](cookbook.md#recipe-scheduled-release-put-an-inject-on-a-clock).
 
+#### Reading the three times
+
+- **Wall time** records when you actually released an inject. The timeline and
+  report keep events in chronological order.
+- **Elapsed exercise time** counts time since Start, excluding pauses. It drives
+  the release countdown.
+- **Scenario time** tells participants when the event happened in the story.
+  A call labelled **Scenario T+3h** can arrive after
+  [20 minutes of exercise time](cookbook.md#recipe-compress-three-hours-into-twenty-minutes).
+  A negative label marks backstory. Pausing, rescheduling, releasing early or
+  resolving an inject leaves its label intact.
+
+Set labels in the scenario before creating the exercise. The launch snapshot
+preserves those labels for the run. For a new **Ad-hoc inject**, enter whole
+minutes in **Scenario time**. Only a pending inject added during an active or
+paused run offers **Edit scenario time**. Enter a new value or leave the field
+blank to clear it, then choose **Save**. The countdown stays unchanged.
+
 #### Who chooses the branch
 
 Two different decisions, and they belong to two different people:

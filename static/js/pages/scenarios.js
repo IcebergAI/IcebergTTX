@@ -6,6 +6,24 @@ function scenarioKey() {
   return _scenarioKeyCounter++;
 }
 
+const MAX_INJECT_MINUTES = 2147483647;
+
+function validInjectMinutes(value, minimum) {
+  return value == null || (Number.isInteger(value) && value >= minimum && value <= MAX_INJECT_MINUTES);
+}
+
+function parseScenarioFile(text) {
+  // JSON.parse otherwise turns e.g. 3.0 into 3 before the strict API sees it.
+  return JSON.parse(text, (key, value, context) => {
+    if (key === 'scenario_time_offset_minutes' && value !== null &&
+        (!validInjectMinutes(value, -MAX_INJECT_MINUTES) ||
+         (context?.source && !/^-?\d+$/.test(context.source)))) {
+      throw new RangeError('Scenario minutes must be an integer from -2147483647 to 2147483647 or null.');
+    }
+    return value;
+  });
+}
+
 function normalizeId(value, fallback) {
   const normalized = String(value || '')
     .trim()
@@ -58,6 +76,8 @@ function makeInject(id) {
     content: '',
     target_teams: [],
     sequence_order: 0,
+    release_at_minutes: null,
+    scenario_time_offset_minutes: null,
     next_inject_id: null,
     options: [],
     expected_actions: [],
@@ -94,17 +114,17 @@ document.addEventListener('alpine:init', () => {
       const file = event.target.files[0];
       if (!file) return;
       const text = await file.text();
-      let definition;
       try {
-        definition = JSON.parse(text);
-      } catch {
-        this.importError = 'Invalid JSON file.';
+        parseScenarioFile(text);
+      } catch (error) {
+        this.importError = error instanceof RangeError ? error.message : 'Invalid JSON file.';
         event.target.value = '';
         return;
       }
       const resp = await apiFetch('/scenarios/import', {
         method: 'POST',
-        body: JSON.stringify({ definition }),
+        // Keep integer tokens intact for strict server validation on older browsers.
+        body: `{"definition":${text}}`,
       });
       if (resp && resp.ok) {
         this.importSuccess = 'Scenario imported successfully.';
@@ -314,6 +334,7 @@ document.addEventListener('alpine:init', () => {
         target_teams: inj?.target_teams || [],
         sequence_order: inj?.sequence_order || index + 1,
         release_at_minutes: inj?.release_at_minutes ?? null,
+        scenario_time_offset_minutes: inj?.scenario_time_offset_minutes ?? null,
         next_inject_id: inj?.next_inject_id || null,
         options: (inj?.options || []).map((opt, optIndex) => this.normalizeOption(opt, optIndex)),
         expected_actions: expectedActions,
@@ -328,11 +349,12 @@ document.addEventListener('alpine:init', () => {
       if (!file) return;
       const text = await file.text();
       try {
-        this.applyDefinition(JSON.parse(text));
+        this.applyDefinition(parseScenarioFile(text));
         this.error = '';
         this.success = 'Imported JSON into the builder.';
-      } catch {
-        this.error = 'Invalid JSON file.';
+      } catch (error) {
+        this.success = '';
+        this.error = error instanceof RangeError ? error.message : 'Invalid JSON file.';
       }
       event.target.value = '';
     },
@@ -346,6 +368,39 @@ document.addEventListener('alpine:init', () => {
     get activeInject() {
       if (!this.form.injects.length) return null;
       return this.form.injects.find(inj => inj._key === this.activeInjectKey) || this.form.injects[0];
+    },
+
+    // Preserve partial and invalid edits (including a lone minus) as blockers.
+    // Only clearing a field can remove an existing time.
+    setMinutes(field, input) {
+      const text = input.trim();
+      const value = /^[+-]?\d+$/.test(text) ? Number(text) : text;
+      this.activeInject[field] = !text ? null : Number.isSafeInteger(value) ? value : text;
+    },
+
+    scenarioMinutesInput(value) {
+      // Writing numeric -0 back to a text input loses the sign mid-entry (-05).
+      return Object.is(value, -0) ? '-0' : value;
+    },
+
+    scenarioMinutesError(inj) {
+      return validInjectMinutes(inj.scenario_time_offset_minutes, -MAX_INJECT_MINUTES)
+        ? '' : 'Enter whole scenario minutes from -2147483647 to 2147483647.';
+    },
+
+    releaseMinutesError(inj) {
+      return validInjectMinutes(inj.release_at_minutes, 0)
+        ? '' : 'Enter whole release minutes from 0 to 2147483647.';
+    },
+
+    scenarioPreview(inj) {
+      if (inj.scenario_time_offset_minutes == null || this.scenarioMinutesError(inj)) return '';
+      return 'Scenario ' + this.fmtScenarioTime(inj.scenario_time_offset_minutes);
+    },
+
+    releasePreview(inj) {
+      if (this.releaseMinutesError(inj)) return '';
+      return inj.release_at_minutes == null ? 'Manual release' : `Auto-release at ${inj.release_at_minutes} min`;
     },
 
     get activeIndex() {
@@ -424,6 +479,9 @@ document.addEventListener('alpine:init', () => {
         }
         if (!inj.title.trim()) {
           issues.push({ type: 'error', target: 'injects', key: inj._key, text: `${inj.id || 'An inject'} needs a title.` });
+        }
+        for (const error of [this.scenarioMinutesError(inj), this.releaseMinutesError(inj)]) {
+          if (error) issues.push({ type: 'error', target: 'injects', key: inj._key, text: `${inj.id || 'Inject'} · ${error}` });
         }
         if (!inj.content.trim()) {
           issues.push({ type: 'warn', target: 'injects', key: inj._key, text: `${inj.id || 'An inject'} has no participant content yet.` });
@@ -750,6 +808,9 @@ document.addEventListener('alpine:init', () => {
         target_teams: (inj.target_teams || []).filter(Boolean),
         sequence_order: index + 1,
         release_at_minutes: inj.release_at_minutes ?? null,
+        ...(inj.scenario_time_offset_minutes == null ? {} : {
+          scenario_time_offset_minutes: inj.scenario_time_offset_minutes,
+        }),
         next_inject_id: (inj.options || []).length ? null : (inj.next_inject_id || null),
         options: (inj.options || []).map(opt => ({
           id: opt.id,

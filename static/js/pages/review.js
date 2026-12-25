@@ -256,6 +256,10 @@ document.addEventListener('alpine:init', () => {
       return teams.join(', ');
     },
 
+    scenarioTimeLabel(ev) {
+      const offset = this.fmtScenarioTime(ev.scenario_time_offset_minutes);
+      return offset ? 'Scenario ' + offset : '';
+    },
     kindLabel(ev) {
       if (ev.kind === 'state_change') return 'Lifecycle';
       return KIND_LABELS[ev.kind] || ev.kind;

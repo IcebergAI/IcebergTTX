@@ -122,6 +122,13 @@ As a facilitator, create a scenario and exercise. To try the app quickly, open S
 
 ## Docker Deployment
 
+**Scenario time rollout (#328).** Apply migration `a5931fb86b70` and update
+all app replicas and their static assets before anyone enters scenario times.
+During a rolling update, keep older replicas away from draft editing and launch.
+They omit these labels from the immutable launch record. Keep the new schema
+and compatible app version once labels are in use. Downgrade refuses to discard
+stored offsets, including zero.
+
 A `docker-compose.yml` is provided for single-host deployments. It runs the app, PostgreSQL 17, and **Caddy** as a reverse proxy with **automatic HTTPS**.
 
 ```bash
