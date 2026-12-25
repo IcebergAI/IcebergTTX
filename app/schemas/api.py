@@ -19,6 +19,7 @@ from app.models.exercise import ExerciseState, SnapshotProvenance
 from app.models.inject import InjectState
 from app.models.suggested_inject import SuggestedInjectStatus
 from app.models.user import UserRole
+from app.scenario_time import ScenarioMinutes
 
 if TYPE_CHECKING:
     from app.models.exercise import Exercise, ExerciseMember
@@ -218,6 +219,9 @@ class InjectPublic(BaseModel):
     resolution_reason: str | None = None
     # Scheduled release offset in minutes from exercise start (#116); None = manual-only.
     release_offset_minutes: int | None = None
+    scenario_time_offset_minutes: ScenarioMinutes | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Facilitators distinguish launch configuration from runtime additions.
     created_during_run: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     attachment: dict[str, Any] | None = None
@@ -292,6 +296,9 @@ class TimelineEvent(BaseModel):
         str  # inject_released | inject_resolved | response | communication | comment | state_change
     )
     at: str
+    scenario_time_offset_minutes: ScenarioMinutes | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # inject_released
     inject_id: int | None = None
     scenario_node_id: str | None = None

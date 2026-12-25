@@ -137,6 +137,7 @@ class Inject(SQLModel, table=True):
     title, content
     target_teams: str | None   # JSON list of team IDs; NULL = broadcast all
     sequence_order: int
+    scenario_time_offset_minutes: int | None
     state: InjectState
     released_at: datetime | None
     released_by: int | None (FK user.id)
@@ -221,6 +222,7 @@ class Communication(SQLModel, table=True):
 ### Injects `/exercises/{id}/injects`
 - `GET`, `POST`, `GET /{inject_id}`, `PUT /{inject_id}`, `DELETE /{inject_id}`
 - `POST /{inject_id}/release`
+- `PATCH /{inject_id}/scenario-time` for pending injects added during a run
 
 ### Responses `/exercises/{id}/responses`
 - `GET` (facilitator: all; participant: own), `POST` (submit), `GET /{response_id}`
@@ -626,3 +628,24 @@ revision and kind. A rehearsal tests only the requesting facilitator’s private
 in-app notice. Required delivery checks use that facilitator’s successful
 rehearsal for the current revision at launch. Existing exercises without a plan
 keep the usual start rules. Preparation never starts a run automatically.
+
+### Scenario time (#328)
+
+`InjectNode.scenario_time_offset_minutes` is a fixed story label. Copy it to
+each seeded `Inject`, including team copies. Keep zero in the launch snapshot
+and omit unset offsets so older snapshots retain their original representation.
+Migration `a5931fb86b70` adds the nullable column and protects the offset on
+injects present at exact launch.
+
+Creation accepts the offset in JSON or multipart data. A facilitator with
+exercise access can use `PATCH /api/exercises/{exercise_id}/injects/{inject_id}/scenario-time`
+only on a pending inject with `created_during_run=true` before completion.
+The only accepted key is `scenario_time_offset_minutes`. Require it even
+when clearing the label with `null`. Recheck under lock, record
+`InjectUpdated` and dispatch after commit. Leave release jobs alone.
+
+Use `ScenarioMinutes` and `format_scenario_time` in `app/scenario_time.py`
+and `fmtScenarioTime` in the browser. Show the relative label alongside real
+timestamps only when present. Keep timeline and report order chronological.
+Only elapsed exercise time drives `release_offset_minutes`. Pauses, release
+and resolution leave scenario time unchanged.

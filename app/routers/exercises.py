@@ -396,7 +396,7 @@ async def delete_member(
 
 def _export_inject_row(i: Inject, bundle: ExerciseBundle) -> dict:
     resolution = inject_resolution_projection(bundle, i)
-    return {
+    exported = {
         "id": i.id,
         "scenario_node_id": i.scenario_node_id,
         "title": i.title,
@@ -421,6 +421,9 @@ def _export_inject_row(i: Inject, bundle: ExerciseBundle) -> dict:
             for row in resolution["resolutions"]
         ],
     }
+    if i.scenario_time_offset_minutes is not None:
+        exported["scenario_time_offset_minutes"] = i.scenario_time_offset_minutes
+    return exported
 
 
 def _export_response_row(r: Response) -> dict:

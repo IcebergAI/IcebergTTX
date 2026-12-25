@@ -19,6 +19,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.models.inject import InjectProgress
 from app.models.report_summary import ExecutiveSummary
 from app.models.user import UserRole
+from app.scenario_time import format_scenario_time
 from app.services.timeline_service import ExerciseBundle, load_exercise_bundle
 
 
@@ -103,6 +104,12 @@ async def build_report(
     for resolution in bundle.resolutions:
         resolutions_by_inject.setdefault(resolution.inject_id, []).append(resolution)
 
+    # Only released injects can supply story time to the communications log.
+    story_times = {
+        i.id: {"scenario_time_offset_minutes": i.scenario_time_offset_minutes}
+        for i in injects
+        if i.scenario_time_offset_minutes is not None
+    }
     inject_rows = []
     for i in injects:
         assert i.id is not None
@@ -128,6 +135,7 @@ async def build_report(
                 "content": i.content,
                 "target_teams": i.target_teams,  # None = all teams
                 "released_at": _fmt(i.released_at),
+                **story_times.get(i.id, {}),
                 "released_by": name(i.released_by),
                 "resolutions": [
                     {
@@ -151,6 +159,7 @@ async def build_report(
             "subject": c.subject,
             "body": c.body,
             "sent_at": _fmt(c.sent_at),
+            **story_times.get(c.triggered_by_inject_id, {}),
             "visible_to_teams": c.visible_to_teams,
             "sender": name(c.sender_id) if c.sender_id else (c.sender_team or c.external_entity),
         }
@@ -257,6 +266,11 @@ def _action_lines(actions: list[dict]) -> list[str]:
     return lines
 
 
+def _scenario_suffix(row: dict) -> str:
+    label = format_scenario_time(row.get("scenario_time_offset_minutes"))
+    return f" · Scenario {label}" if label else ""
+
+
 def render_markdown(report: dict) -> str:
     """Render the structured report to a Markdown document."""
     ex = report["exercise"]
@@ -307,7 +321,9 @@ def render_markdown(report: dict) -> str:
     for inj in report["injects"]:
         lines.append(f"### {inj['title']}")
         if inj.get("released_at"):
-            lines.append(f"*Released {inj['released_at']} by {inj['released_by']}.*")
+            lines.append(
+                f"*Released {inj['released_at']} by {inj['released_by']}{_scenario_suffix(inj)}.*"
+            )
         for resolution in inj.get("resolutions", []):
             context = resolution["group_id"] or "shared path"
             lines.append(
@@ -337,7 +353,10 @@ def render_markdown(report: dict) -> str:
         lines.append("_No communications were sent._")
     for c in report["communications"]:
         entity = f" ({c['external_entity']})" if c["external_entity"] else ""
-        lines.append(f"- **[{c['direction']}]** {c['subject']}{entity} — {c['sent_at'] or '—'}")
+        lines.append(
+            f"- **[{c['direction']}]** {c['subject']}{entity} — "
+            f"{c['sent_at'] or '—'}{_scenario_suffix(c)}"
+        )
         if c["body"]:
             lines.append(f"  - {c['body']}")
     lines.append("")

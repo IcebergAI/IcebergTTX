@@ -252,7 +252,7 @@ has reached it.
 
 !!! tip "A timed inject needs no branch at all"
     An **unreferenced** node — one nothing links to — is the natural shape for a parallel
-    timeline: *at T+40, the press calls*, regardless of what the team decided. Give it a
+    timeline: *after 40 minutes of exercise time, the press calls*, regardless of what the team decided. Give it a
     `release_at_minutes` and no `next_inject_id` pointing at it, and it fires on its clock.
 
     Its **countdown** is exempt from the progression cursor, because it is declared in the
@@ -270,6 +270,46 @@ has reached it.
     the scenario graph and takes no part in cycle detection. It also does not change who
     chooses the branch — that is still settled by the team's response. Omit the field (the
     default) for manual-only release.
+
+## Recipe: compress three hours into twenty minutes
+
+Release the outage notice by hand at the start. Five minutes later, the team
+learns what happened two days earlier. At minute 20, a journalist calls about
+the three-hour outage.
+
+```json title="compressed-outage.json"
+{
+  "title": "Three hours offline",
+  "start_inject_id": "outage",
+  "injects": [
+    {
+      "id": "outage",
+      "title": "Bookings stop",
+      "content": "Customers cannot book online. Who needs to know first?",
+      "scenario_time_offset_minutes": 0
+    },
+    {
+      "id": "warning",
+      "title": "An earlier warning surfaces",
+      "content": "Support received a warning about failed bookings. What would you check?",
+      "release_at_minutes": 5,
+      "scenario_time_offset_minutes": -2880
+    },
+    {
+      "id": "press",
+      "title": "A journalist calls",
+      "content": "Bookings have been offline for three hours. What can you confirm publicly?",
+      "release_at_minutes": 20,
+      "scenario_time_offset_minutes": 180
+    }
+  ]
+}
+```
+
+Neither timed inject depends on a branch. Their countdowns run from exercise
+start. The warning shows **Scenario T-48h** and the call shows **Scenario T+3h**.
+A five-minute pause before the call moves its delivery to 25 minutes after
+start. The labels stay fixed and the review still lists events in release order.
 
 ## Recipe: free-text vs option responses
 

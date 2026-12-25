@@ -81,13 +81,17 @@
         <template x-for="(inj, idx) in injects" :key="inj.id">
           <article class="briefing" :class="isCurrentBrief(inj) ? 'released' : ''">
             <div class="p-5">
-              <div class="flex items-center gap-2 mb-1.5">
+              <div class="flex flex-wrap items-center gap-2 mb-1.5">
                 <span class="smallcaps"
                       :class="isCurrentBrief(inj) ? '' : 'text-muted'"
                       :style="isCurrentBrief(inj) ? 'color: var(--accent-d);' : ''"
                       x-text="briefLabel(inj)"></span>
                 <span class="mono text-[11px] text-faint"
                       x-text="(inj.scenario_node_id || '') + ' · ' + fmtTime(inj.released_at)"></span>
+                <template x-if="fmtScenarioTime(inj.scenario_time_offset_minutes)">
+                  <span class="mono text-[11px] text-ink-soft"
+                        x-text="'Scenario ' + fmtScenarioTime(inj.scenario_time_offset_minutes)"></span>
+                </template>
               </div>
 
               <h2 class="font-semibold tracking-tight"

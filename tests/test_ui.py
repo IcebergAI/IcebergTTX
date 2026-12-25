@@ -222,6 +222,56 @@ def test_scenario_editor_preserves_branch_targets(page: Page):
     assert options[0]["next_inject_id"] == "inject_02"
 
 
+def test_scenario_time_survives_early_release(page: Page):
+    login_facilitator(page)
+    scenario_id = _make_scenario(page)
+    page.goto(f"{BASE}/scenarios/{scenario_id}/edit")
+    first = page.get_by_test_id("scenario-outline").get_by_text("Initial Alert")
+    first.click()
+    story = page.get_by_test_id("inject-scenario-minutes")
+    release = page.get_by_test_id("inject-release-minutes")
+    story.fill("180")
+    release.fill("20")
+    expect(page.get_by_test_id("inject-scenario-preview")).to_have_text("Scenario T+3h")
+    expect(page.get_by_test_id("inject-release-preview")).to_have_text("Auto-release at 20 min")
+    page.get_by_test_id("scenario-save-top").click()
+    expect(page.locator("#scenario-form-success")).to_have_text("Saved successfully.")
+    page.reload()
+    first.click()
+    expect(story).to_have_value("180")
+    expect(release).to_have_value("20")
+
+    exercise_id = _make_exercise(page, scenario_id)
+    _enrol_participant(page, exercise_id)
+    path = f"/exercises/{exercise_id}"
+    assert api_post(page, f"{path}/start").ok
+    page.goto(f"{BASE}{path}/facilitate")
+    row = page.get_by_test_id("facilitator-pane-injects").locator(".node").filter(
+        has_text="Initial Alert"
+    )
+    expect(row.get_by_title("Auto-releases at 20 min")).to_be_visible()
+    expect(row.get_by_text("Scenario T+3h", exact=True)).to_be_visible()
+    with page.expect_response(_api_url(f"{path}/injects/*/release")) as response:
+        row.get_by_role("button", name="Release", exact=True).click()
+    assert response.value.ok
+    live = response.value.json()
+    assert live["scenario_time_offset_minutes"] == 180
+    assert live["released_at"]
+    # Format the recorded release in the browser's locale, independent of the test host.
+    wall_time = page.evaluate(
+        "iso => new Date(iso).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})",
+        live["released_at"],
+    )
+    expect(row.get_by_text(f"live {wall_time}", exact=True)).to_be_visible()
+    expect(row.get_by_text("Scenario T+3h", exact=True)).to_be_visible()
+
+    login_participant(page)
+    page.goto(f"{BASE}{path}/participate")
+    brief = page.locator("article.briefing").filter(has_text="Initial Alert")
+    expect(brief.get_by_text("Scenario T+3h", exact=True)).to_be_visible()
+    expect(brief.get_by_text(wall_time)).to_be_visible()
+
+
 def test_scenario_editing_follows_the_first_revision(page: Page):
     login_facilitator(page)
     original = _make_scenario(page)
@@ -345,6 +395,9 @@ def test_scenario_builder_creates_structured_scenario(page: Page):
     page.get_by_test_id("inject-title").fill("Initial Alert")
     page.get_by_test_id("inject-content").fill("Service desk reports a suspicious outage.")
     page.get_by_test_id("inject-target-team").check()
+    # Enter each digit separately so re-rendering at -0 cannot silently drop the sign.
+    page.get_by_test_id("inject-scenario-minutes").press_sequentially("-05")
+    expect(page.get_by_test_id("inject-scenario-preview")).to_have_text("Scenario T-5m")
 
     page.get_by_test_id("scenario-outline").get_by_role("button", name="+ Add").click()
     page.get_by_test_id("inject-title").fill("Containment Decision")
@@ -373,6 +426,7 @@ def test_scenario_builder_creates_structured_scenario(page: Page):
     assert definition["injects"][0]["target_teams"] == ["it_ops"]
     assert definition["injects"][0]["options"][0]["next_inject_id"] == "inject_02"
     assert definition["injects"][0]["expected_actions"] == ["Notify the incident commander"]
+    assert definition["injects"][0]["scenario_time_offset_minutes"] == -5
 
 
 def test_scenario_editor_preserves_hidden_triggered_communications(page: Page):
@@ -635,6 +689,230 @@ def test_late_navigation_cannot_replace_back_destination(page: Page):
     )
     expect(page).to_have_url(f"{BASE}/dashboard")
     expect(page.locator(".crumb-leaf")).to_have_text("Command center")
+
+
+@pytest.mark.parametrize("width", [320, 390])
+def test_mobile_runtime_scenario_time_create_edit_and_clear(page: Page, width: int):
+    page.set_viewport_size({"width": width, "height": 844})
+    login_facilitator(page)
+    exercise_id = _make_exercise(page, _make_scenario(page))
+    path = f"/exercises/{exercise_id}"
+    page.goto(f"{BASE}{path}/facilitate")
+    page.get_by_role("button", name="Start", exact=True).click()
+    pane = page.get_by_test_id("facilitator-pane-injects")
+    pane.get_by_role("button", name="+ Ad-hoc inject").click()
+    pane.get_by_placeholder("Title…").fill("Earlier call")
+    pane.get_by_placeholder("Content…").fill("The caller left a message.")
+    pane.locator('[name="scenario_time_offset_minutes"]').fill("-65")
+    create_url = _api_url(f"{path}/injects")
+    with page.expect_response(
+        lambda r: r.url == create_url and r.request.method == "POST"
+    ) as created:
+        pane.get_by_role("button", name="Add", exact=True).click()
+    assert created.value.status == 201
+    inject = created.value.json()
+    assert inject["state"] == "pending" and inject["scenario_time_offset_minutes"] == -65
+    row = pane.locator(".node").filter(has_text="Earlier call")
+    expect(row.get_by_text("Scenario T-1h 05m", exact=True)).to_be_visible()
+    row.get_by_text("Edit scenario time", exact=True).click()
+    minutes = row.locator('[name="minutes"]')
+    expect(minutes).to_have_value("-65")
+    assert pane.evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    # A second facilitator tab can only learn about these edits from live frames.
+    observer = page.context.new_page()
+    observer.goto(f"{BASE}{path}/facilitate")
+    other = observer.get_by_test_id("facilitator-pane-injects").locator(".node").filter(
+        has_text="Earlier call"
+    )
+    expect(other.get_by_text("Scenario T-1h 05m", exact=True)).to_be_visible()
+    url = _api_url(f"{path}/injects/{inject['id']}/scenario-time")
+    for value in (0, None):
+        minutes.fill("" if value is None else str(value))
+        with page.expect_response(url) as saved:
+            row.get_by_role("button", name="Save", exact=True).click()
+        assert saved.value.ok
+        updated = saved.value.json()
+        assert updated.get("scenario_time_offset_minutes") == value
+        assert updated["release_offset_minutes"] is None
+        for view in (row, other):
+            if value is None:
+                expect(view).to_be_visible()
+                expect(view.get_by_text(re.compile(r"^Scenario T"))).to_have_count(0)
+            else:
+                expect(view.get_by_text("Scenario T+0m", exact=True)).to_be_visible()
+    observer.close()
+
+
+def test_console_and_navigation_process_the_same_transition_independently(page: Page):
+    login_facilitator(page)
+    eid = _make_exercise(page, _make_scenario(page))
+    assert api_post(page, f"/exercises/{eid}/start").ok
+    page.evaluate(f"document.cookie = 'dt_current_exercise={eid}; path=/'")
+    page.goto(f"{BASE}/exercises/{eid}/facilitate")
+    page.wait_for_function(
+        """() => ['.app', '.fac-console'].every(
+            s => document.querySelector(s)?._x_dataStack?.[0]?.wsConnected)"""
+    )
+
+    # Both real sockets subscribe to this exercise. Deliver the same transition
+    # to the navigation first, then ensure closing the console leaves it connected.
+    result = page.get_by_test_id("facilitator-console").evaluate(
+        """el => {
+            const nav = document.querySelector('.app')._x_dataStack[0];
+            const screen = el._x_dataStack[0];
+            const socket = nav.ws, close = nav.disconnectWs;
+            const before = nav.exercisesRequestGeneration;
+            const data = JSON.stringify({type: 'exercise_state_change',
+              exercise_id: nav.wsExerciseId, payload: {transition_id: 901, new_state: 'paused'}});
+            for (const target of [nav, screen]) {
+              target.ws.dispatchEvent(new MessageEvent('message', {data}));
+            }
+            screen.disconnectWs?.();
+            return [screen.exercise.state, screen.ws === null, nav.ws === socket,
+                    nav.disconnectWs === close, socket.readyState === WebSocket.OPEN,
+                    nav.exercisesRequestGeneration - before];
+        }"""
+    )
+    assert result == ["paused", True, True, True, True, 1]
+
+
+def test_reconnect_snapshot_preserves_saved_scenario_time(page: Page):
+    login_facilitator(page)
+    path = f"/exercises/{_make_exercise(page, _make_scenario(page))}"
+    assert api_post(page, f"{path}/start").ok
+    created = api_post(
+        page,
+        f"{path}/injects",
+        {
+            "title": "Earlier call",
+            "content": "Message",
+            "scenario_time_offset_minutes": -65,
+        },
+    )
+    assert created.status == 201
+    page.goto(f"{BASE}{path}/facilitate")
+    rows = page.get_by_test_id("facilitator-pane-injects").locator(".node")
+    row = rows.filter(has_text="Earlier call")
+    expect(row.get_by_text("Scenario T-1h 05m", exact=True)).to_be_visible()
+
+    # Isolate the reconnect read from socket echoes. A second row known only to the
+    # server proves the console still consumes the rest of the delayed snapshot.
+    console = page.get_by_test_id("facilitator-console")
+    page.wait_for_function("() => !!document.querySelector('.fac-console')._x_dataStack[0].ws")
+    console.evaluate("el => el._x_dataStack[0].disconnectWs()")
+    assert api_post(page, f"{path}/injects", {"title": "New notice", "content": "Update"}).ok
+    refresh = console.evaluate_handle(
+        """async (el, path) => {
+          const original = window.fetch;
+          let release, captured;
+          const gate = new Promise(resolve => { release = resolve; });
+          window.fetch = (url, options) => {
+            const response = original(url, options);
+            if (url !== path) return response;
+            captured = response;
+            return gate.then(() => response);
+          };
+          try {
+            const pending = el._x_dataStack[0].load();
+            const snapshot = await (await captured).clone().json();
+            return {snapshot, finish() { release(); return pending; }};
+          } finally {
+            window.fetch = original;
+          }
+        }""",
+        f"/api{path}/injects",
+    )
+    stale = refresh.evaluate("r => r.snapshot.find(i => i.title === 'Earlier call')")
+    assert stale["scenario_time_offset_minutes"] == -65
+    notice = rows.filter(has_text="New notice")
+    expect(notice).to_have_count(0)
+    row.get_by_text("Edit scenario time", exact=True).click()
+    minutes = row.locator('[name="minutes"]')
+    minutes.fill("0")
+    url = _api_url(f"{path}/injects/{created.json()['id']}/scenario-time")
+    with page.expect_response(url) as saved:
+        row.get_by_role("button", name="Save", exact=True).click()
+    assert saved.value.ok
+    label = row.get_by_text("Scenario T+0m", exact=True)
+    expect(label).to_be_visible()
+    refresh.evaluate("r => r.finish()")
+    expect(notice).to_be_visible()
+    expect(label).to_be_visible()
+    expect(minutes).to_have_value("0")
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "field", "first"),
+    [
+        ("scenario-time", "scenario_time_offset_minutes", 0),
+        ("schedule", "release_offset_minutes", 45),
+    ],
+)
+def test_delayed_time_patch_keeps_newer_socket_edit(
+    page: Page, endpoint: str, field: str, first: int
+):
+    login_facilitator(page)
+    path = f"/exercises/{_make_exercise(page, _make_scenario(page))}"
+    assert api_post(page, f"{path}/start").ok
+    created = api_post(page, f"{path}/injects", {"title": "Later call", "content": "Update"})
+    assert created.status == 201 and created.json()["state"] == "pending"
+    inject_id = created.json()["id"]
+    url = _api_url(f"{path}/injects/{inject_id}/{endpoint}")
+    page.goto(f"{BASE}{path}/facilitate")
+    page.wait_for_function(
+        "() => document.querySelector('.fac-console')?._x_dataStack?.[0]?.wsConnected"
+    )
+    row = (
+        page.get_by_test_id("facilitator-pane-injects")
+        .locator(".node")
+        .filter(has_text="Later call")
+    )
+    if endpoint == "scenario-time":
+        row.get_by_text("Edit scenario time", exact=True).click()
+        row.locator('[name="minutes"]').fill(str(first))
+        save = row.get_by_role("button", name="Save", exact=True)
+        earlier = row.get_by_text("Scenario T+0m", exact=True)
+        newer = row.get_by_text("Scenario T+30m", exact=True)
+    else:
+        row.get_by_role("button", name="Schedule an automatic release").click()
+        row.get_by_label("Release at").fill(str(first))
+        save = row.get_by_role("button", name="Set", exact=True)
+        earlier = row.get_by_title("Auto-releases at 45 min")
+        newer = row.get_by_title("Auto-releases at 30 min")
+
+    # Delay only the first HTTP acknowledgement. Both socket updates arrive normally.
+    gate = page.evaluate_handle(
+        """target => {
+          const original = window.fetch;
+          let release;
+          const held = new Promise(resolve => { release = resolve; });
+          window.fetch = async (url, options) => {
+            const response = await original(url, options);
+            if (options?.method === 'PATCH' && new URL(url, location.href).href === target) {
+              await held;
+            }
+            return response;
+          };
+          return () => { window.fetch = original; release(); };
+        }""",
+        url,
+    )
+    try:
+        with page.expect_response(url) as committed:
+            save.click()
+        assert committed.value.ok and committed.value.json()[field] == first
+        expect(save).to_be_disabled()
+        expect(earlier).to_be_visible()
+        changed = page.request.patch(url, headers={"Origin": BASE}, data={field: 30})
+        assert changed.ok and changed.json()["state"] == "pending"
+        expect(newer).to_be_visible()
+    finally:
+        gate.evaluate("release => release()")
+    expect(save).to_be_enabled()
+    expect(newer).to_be_visible()
+    expect(row.get_by_role("button", name="Release", exact=True)).to_be_enabled()
 
 
 def test_facilitator_console_mobile_panes_are_reachable_without_overflow(page: Page):

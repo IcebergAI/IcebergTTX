@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import asyncpg
 import pytest
+from sqlalchemy.exc import DBAPIError
 
 from app.database import make_async_url, make_asyncpg_dsn
 
@@ -275,6 +276,11 @@ async def test_launch_snapshot_migration_preserves_legacy_uncertainty(empty_data
         assert exercises["Legacy draft"]["provenance"] == "pending"
         assert all(row["launch_snapshot_digest"] is None for row in exercises.values())
         assert await connection.fetchval("SELECT count(*) FROM exercise_launch_snapshot") == 0
+        # Upgrading leaves both existing injects unlabelled.
+        labelled = await connection.fetchval(
+            "SELECT count(scenario_time_offset_minutes) FROM inject"
+        )
+        assert labelled == 0
 
         with pytest.raises(asyncpg.CheckViolationError):
             await connection.execute(
@@ -390,6 +396,11 @@ async def test_launch_snapshot_migration_preserves_legacy_uncertainty(empty_data
             )
         with pytest.raises(asyncpg.RaiseError, match="inject fields are immutable"):
             await connection.execute(
+                "UPDATE inject SET scenario_time_offset_minutes = 0 WHERE exercise_id = $1",
+                draft_id,
+            )
+        with pytest.raises(asyncpg.RaiseError, match="inject fields are immutable"):
+            await connection.execute(
                 "DELETE FROM inject WHERE exercise_id = $1",
                 draft_id,
             )
@@ -427,6 +438,12 @@ async def test_launch_snapshot_migration_preserves_legacy_uncertainty(empty_data
             draft_id,
         )
         assert runtime_origin is True
+        offset = await connection.fetchval(
+            "UPDATE inject SET scenario_time_offset_minutes = -90 WHERE id = $1 "
+            "RETURNING scenario_time_offset_minutes",
+            runtime_inject_id,
+        )
+        assert offset == -90
         await connection.execute(
             "UPDATE inject SET title = 'Runtime edited' WHERE id = $1",
             runtime_inject_id,
@@ -439,5 +456,17 @@ async def test_launch_snapshot_migration_preserves_legacy_uncertainty(empty_data
                     "SET content = '{\"changed\":true}' WHERE digest = $1",
                     digest,
                 )
+
+        # The one labelled inject is at T+0m. Zero must protect the column too.
+        await connection.execute(
+            "UPDATE inject SET scenario_time_offset_minutes = 0 WHERE id = $1",
+            runtime_inject_id,
+        )
+        with pytest.raises(DBAPIError, match="Downgrade would discard stored inject"):
+            await asyncio.to_thread(_run_alembic, "downgrade", empty_database, "f25d908bac61")
+        preserved = await connection.fetchval(
+            "SELECT scenario_time_offset_minutes FROM inject WHERE id = $1", runtime_inject_id
+        )
+        assert preserved == 0
     finally:
         await connection.close()

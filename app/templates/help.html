@@ -158,6 +158,7 @@
   "free_text_response": true,
   "sequence_order": 1,
   "release_at_minutes": 15,
+  "scenario_time_offset_minutes": 185,
   "next_inject_id": null,
   "options": [
     { "id": "opt_isolate", "label": "Isolate affected systems immediately", "next_inject_id": "inject_02a" },
@@ -191,6 +192,10 @@
       <div class="grid gap-x-4 text-[13px]" style="grid-template-columns: 160px 1fr;">
         <div class="smallcaps text-muted pt-0.5">release_at_minutes</div>
         <div class="text-ink-soft">Optional. Auto-releases this inject that many minutes after the exercise starts (pause-aware). The facilitator can clear the schedule before launch or release the inject early when the team reaches it. Omit for manual release only.</div>
+      </div>
+      <div class="text-[13px] text-ink-soft">
+        <code class="mono text-[12px]">scenario_time_offset_minutes</code>
+        <p>Optional whole minutes from the start of the story. The example schedules release after 15 minutes of exercise time and shows <strong>Scenario T+3h 05m</strong> beside the actual release time. Use 0 for the start or negative minutes for backstory. Pauses and schedule changes leave this label unchanged.</p>
       </div>
       <div class="grid gap-x-4 text-[13px]" style="grid-template-columns: 160px 1fr;">
         <div class="smallcaps text-muted pt-0.5">triggers_communications</div>

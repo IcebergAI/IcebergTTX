@@ -224,6 +224,14 @@ const uiHelpers = {
     if (!isoStr) return '—';
     return new Date(isoStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   },
+  fmtScenarioTime(minutes) {
+    if (!Number.isInteger(minutes)) return '';
+    const h = Math.floor(Math.abs(minutes) / 60), m = Math.abs(minutes) % 60;
+    const sign = minutes < 0 ? '-' : '+';
+    if (!h) return `T${sign}${m}m`;
+    const tail = m ? ' ' + String(m).padStart(2, '0') + 'm' : '';
+    return `T${sign}${h}h${tail}`;
+  },
   // Exercise clock (#116): whole seconds → H:MM:SS (drops the hours field under an hour).
   fmtClock(seconds) {
     if (seconds == null || Number.isNaN(seconds)) return '—';
@@ -308,6 +316,8 @@ const uiHelpers = {
 // (retrying can't succeed and each retry emits a server-side audit event), and
 // are handled per-code in onclose (4001 -> re-auth, 4003 -> access-denied).
 
+// Declare the socket fields on every owner. An undeclared Alpine property
+// can otherwise overwrite the parent navigation's connection or transition ID.
 function connectExerciseWs(exerciseId, component, options = {}, attempt = 0) {
   const { viewParams, onMessage, onOpen } = options;
   if (component.destroyed) return;
@@ -494,7 +504,10 @@ document.addEventListener('alpine:init', () => {
     mobileNavOpen: false,
     // Shell-level socket keeps the unread badge live on every route (#207).
     ws: null,
+    disconnectWs: null,
+    wsTransition: null,
     wsConnected: false,
+    wsAccessDenied: false,
     wsExerciseId: null,
     pingInterval: null,
     reconnectTimeout: null,
@@ -512,7 +525,16 @@ document.addEventListener('alpine:init', () => {
       // sidebarNav lives outside #app-main, so the soft-nav engine never re-runs init().
       // Pages that change an exercise's lifecycle announce it, and only then do we refetch
       // — navigating alone is not a lifecycle change, and the page is already fetching.
-      document.addEventListener('dt:exercises-changed', async () => {
+      // The page and sidebar each receive the same lifecycle frame. Both own
+      // their view state, but the exercise list only needs one refresh.
+      let lastTransition;
+      document.addEventListener('dt:exercises-changed', async ({ detail }) => {
+        const id = detail?.exercise_id;
+        const transition = detail?.payload?.transition_id;
+        if (Number.isSafeInteger(id) && Number.isSafeInteger(transition)) {
+          if (lastTransition?.id === id && transition <= lastTransition.transition) return;
+          lastTransition = { id, transition };
+        }
         await this.refreshExercises();
         this.refreshUnread();
       }, { signal });
@@ -575,7 +597,7 @@ document.addEventListener('alpine:init', () => {
         onMessage: (msg) => {
           if (msg.type === 'communication_received') this.refreshUnread();
           if (msg.type === 'exercise_state_change') {
-            document.dispatchEvent(new CustomEvent('dt:exercises-changed'));
+            document.dispatchEvent(new CustomEvent('dt:exercises-changed', { detail: msg }));
           }
         },
       });

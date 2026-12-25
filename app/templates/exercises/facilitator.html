@@ -166,9 +166,13 @@
                             <span class="truncate" x-text="inj.attachment.filename"></span>
                           </a>
                         </template>
-                        <span x-show="inj.state === 'released'"
+                        <span x-show="inj.state === 'released' || (inj.state === 'resolved' && inj.released_at && fmtScenarioTime(inj.scenario_time_offset_minutes))"
                               class="mono text-[10.5px] text-muted"
-                              x-text="'live ' + fmtTime(inj.released_at)"></span>
+                              x-text="(inj.state === 'resolved' ? 'released ' : 'live ') + fmtTime(inj.released_at)"></span>
+                        <template x-if="fmtScenarioTime(inj.scenario_time_offset_minutes)">
+                          <span class="mono text-[11px] text-ink-soft"
+                                x-text="'Scenario ' + fmtScenarioTime(inj.scenario_time_offset_minutes)"></span>
+                        </template>
                         <span x-show="inj.state === 'resolved'"
                               class="mono text-[10.5px] text-faint">resolved</span>
                         <!-- Scheduled auto-release countdown (#116) -->
@@ -229,6 +233,23 @@
                   <p x-show="scheduleErrors[inj.id]" x-cloak role="alert"
                      class="mt-1 text-[11.5px] text-crit" x-text="scheduleErrors[inj.id]"></p>
 
+                  <template x-if="canEditScenarioTime(inj)">
+                    <details class="mt-1 text-[12px] text-ink-soft">
+                      <summary class="cursor-pointer">Edit scenario time</summary>
+                      <form @submit.prevent="saveScenarioTime(inj, $event.target.elements.minutes.value)">
+                        <label class="block">Scenario time (minutes)
+                          <input name="minutes" type="number" min="-2147483647" max="2147483647" step="1"
+                                 :value="inj.scenario_time_offset_minutes" :disabled="!!scenarioSaving[inj.id]"
+                                 class="w-full rounded-md ring-rule px-2 py-1 bg-surface" />
+                        </label>
+                        <p class="text-muted">Leave blank to clear. Release timing stays the same.</p>
+                        <button type="submit" :disabled="!!scenarioSaving[inj.id]"
+                                class="btn btn-ghost px-2.5 text-[12px]">Save</button>
+                        <p x-show="scenarioErrors[inj.id]" role="alert" class="text-crit" x-text="scenarioErrors[inj.id]"></p>
+                      </form>
+                    </details>
+                  </template>
+
                   <!-- Expected actions (from scenario definition) -->
                   <template x-if="inj.state === 'released' && nodeMap[inj.scenario_node_id] && nodeMap[inj.scenario_node_id].expected_actions && nodeMap[inj.scenario_node_id].expected_actions.length">
                     <details class="mt-2 pt-2 border-t" style="border-color: var(--rule);">
@@ -259,12 +280,19 @@
                   class="btn btn-ghost h-7 px-3 text-[12px] w-full justify-center">
             <span x-text="showAddInject ? 'Hide ad-hoc inject' : '+ Ad-hoc inject'"></span>
           </button>
-          <div x-show="showAddInject"
+          <form x-show="showAddInject" @submit.prevent="addInject()"
                class="mt-2 p-3 rounded-lg stripe border border-dashed rule-2">
             <input type="text" x-model="newTitle" placeholder="Title…"
                    class="w-full rounded-md ring-rule px-2 py-1 text-[12.5px] mb-1.5 bg-surface" />
             <textarea rows="2" x-model="newContent" placeholder="Content…"
                       class="w-full rounded-md ring-rule px-2 py-1 text-[12.5px] resize-none bg-surface mb-1.5"></textarea>
+            <label class="block text-[12px] text-ink-soft mb-1.5">
+              Scenario time (minutes, optional)
+              <input type="number" name="scenario_time_offset_minutes" x-model="newScenarioMinutes"
+                     min="-2147483647" max="2147483647" step="1" placeholder="e.g. 180 for T+3h"
+                     class="w-full rounded-md ring-rule px-2 py-1 bg-surface" />
+              <span class="text-muted">Use negative minutes for backstory. This does not schedule release.</span>
+            </label>
             <div class="mb-1.5">
               <label class="btn btn-ghost h-7 px-2.5 text-[11.5px] cursor-pointer">
                 <span x-text="newAttachment ? 'Change file' : 'Attach file'"></span>
@@ -289,10 +317,10 @@
                   <option :value="group.id" x-text="group.label || group.id"></option>
                 </template>
               </select>
-              <button @click="addInject()"
+              <button type="submit"
                       class="btn btn-primary h-6 px-3 text-[11.5px]">Add</button>
             </div>
-          </div>
+          </form>
         </div>
       </div>
     </div>

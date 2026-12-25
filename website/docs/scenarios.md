@@ -61,6 +61,7 @@ The builder is a three-pane workspace:
   "free_text_response": true,
   "sequence_order": 1,
   "release_at_minutes": 15,
+  "scenario_time_offset_minutes": 185,
   "next_inject_id": null,
   "options": [
     { "id": "opt_isolate", "label": "Isolate affected systems immediately", "next_inject_id": "inject_02a" },
@@ -101,6 +102,18 @@ The builder is a three-pane workspace:
     resuming re-arms it with the remaining offset. The facilitator can clear
     the schedule before launch or release the inject early once the team reaches it.
     Omit (or `null`) for manual release only, which is the default.
+
+`scenario_time_offset_minutes`
+:   Optional. In the builder, enter **Scenario minutes** to label when the event
+    happens relative to the start of the story. In JSON, use an integer from
+    `-2147483647` to `2147483647`.
+    Omit the field or use `null` for no label. Zero displays **Scenario T+0m**.
+    For backstory, `-2880` displays **Scenario T-48h**.
+
+    The example above shows **Scenario T+3h 05m** even though the countdown
+    uses 15 minutes of elapsed exercise time. You can label manual injects too.
+    The label stays fixed through pauses and early or delayed releases.
+    See [Compress three hours into twenty minutes](cookbook.md#recipe-compress-three-hours-into-twenty-minutes).
 
 `expected_actions`
 :   Evaluator cues shown alongside responses in the facilitator console (and used
@@ -157,6 +170,9 @@ participant response and produces:
 - a **decision-quality rating** — good, adequate, or poor;
 - a brief assessment of the reasoning;
 - a **suggested follow-up inject** the facilitator can approve and queue.
+
+When supplied, scenario labels give the assessment and executive summary prompts
+the story time independently of the exercise duration.
 
 Assessments appear in the AI-assessment column of each response card, and in the
 right pane's AI-suggestions widget. The **Flagged** filter surfaces responses the AI

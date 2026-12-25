@@ -4,6 +4,8 @@ import graphlib
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.scenario_time import ScenarioMinutes
+
 # Sanity bound on scenario size. Real tabletop scenarios have at most dozens of
 # injects; this guards against pathological or malicious payloads (#18). Set well
 # above any realistic scenario so legitimate authoring is never blocked.
@@ -87,6 +89,10 @@ class InjectNode(BaseModel):
     # inject auto-releases. None = manual-only. Purely a timing hint — it adds no graph
     # edge, so `_check_no_cycles` is unaffected.
     release_at_minutes: int | None = Field(default=None, le=_PG_INT_MAX)
+    # Keep legacy scenario exports and launch snapshots unchanged when unlabelled.
+    scenario_time_offset_minutes: ScenarioMinutes | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("id")
     @classmethod

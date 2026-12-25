@@ -139,6 +139,8 @@ document.addEventListener('alpine:init', () => {
     responseErrors: {},
     commentErrors: {},
     ws: null,
+    disconnectWs: null,
+    wsTransition: null,
     wsConnected: false,
     wsAccessDenied: false,  // set on a terminal 4003 close (removed/denied) (#264)
     pingInterval: null,
@@ -310,7 +312,7 @@ document.addEventListener('alpine:init', () => {
               ...msg.payload,
               state: msg.payload.new_state || msg.payload.state,
             };
-            document.dispatchEvent(new CustomEvent('dt:exercises-changed'));
+            document.dispatchEvent(new CustomEvent('dt:exercises-changed', { detail: msg }));
           }
           if (msg.type === 'inject_comment_created') {
             this.upsertComment(msg.payload);
@@ -416,6 +418,11 @@ document.addEventListener('alpine:init', () => {
     newContent: '',
     newGroup: '',
     newAttachment: null,
+    newScenarioMinutes: '',
+    scenarioSaving: {},
+    scenarioErrors: {},
+    timeSaveVersion: 0,
+    timeSaves: {},
     showAddInject: false,
     showAddMember: false,
     showOpsPanel: false,
@@ -425,6 +432,8 @@ document.addEventListener('alpine:init', () => {
     mobileMediaListener: null,
     responseFilter: 'all',
     ws: null,
+    disconnectWs: null,
+    wsTransition: null,
     wsConnected: false,
     wsAccessDenied: false,  // set on a terminal 4003 close (removed/denied) (#264)
     pingInterval: null,
@@ -672,6 +681,54 @@ document.addEventListener('alpine:init', () => {
       return inj.state === 'pending' && this.exState !== 'completed' && !this.scheduleFrozen(inj);
     },
 
+    canEditScenarioTime(inj) {
+      return inj.created_during_run === true && inj.state === 'pending' &&
+        ['active', 'paused'].includes(this.exState);
+    },
+
+    async confirmTime(original, updated, field) {
+      const row = this.injectById(original.id);
+      if (!row || row.state !== 'pending' || this.destroyed) return;
+      // A second facilitator may have edited the same field before this reply
+      // arrived. Resolve only a conflicting replacement, using a single-row read.
+      if (row !== original && (row[field] ?? null) !== (updated[field] ?? null)) {
+        const latest = await snapshot(`/exercises/${exerciseId}/injects/${original.id}`);
+        if (this.destroyed || this.injectById(original.id) !== row || row.state !== 'pending') return;
+        if (!latest.data) throw new Error('Time confirmation failed');
+        updated = latest.data;
+      }
+      if (updated.state !== 'pending') {
+        Object.assign(row, updated);
+        return;
+      }
+      row[field] = updated[field] ?? null;
+      // A successful PATCH can precede its socket echo during reconnect.
+      this.timeSaves[row.id] = { ...this.timeSaves[row.id], [field]: ++this.timeSaveVersion };
+    },
+
+    async saveScenarioTime(inj, raw) {
+      if (!this.canEditScenarioTime(inj) || this.scenarioSaving[inj.id]) return;
+      const minutes = raw === '' ? null : Number(raw);
+      if (minutes !== null && (!Number.isInteger(minutes) || Math.abs(minutes) > 2147483647)) {
+        this.scenarioErrors[inj.id] = 'Enter whole minutes between -2147483647 and 2147483647.';
+        return;
+      }
+      this.scenarioSaving[inj.id] = true;
+      this.scenarioErrors[inj.id] = '';
+      try {
+        const r = await apiFetch(`/exercises/${exerciseId}/injects/${inj.id}/scenario-time`, {
+          method: 'PATCH',
+          body: JSON.stringify({ scenario_time_offset_minutes: minutes }),
+        });
+        if (!r?.ok) throw new Error('Scenario time update failed');
+        await this.confirmTime(inj, await r.json(), 'scenario_time_offset_minutes');
+      } catch {
+        this.scenarioErrors[inj.id] = 'Could not confirm scenario time. Refresh to check the current value.';
+      } finally {
+        this.scenarioSaving[inj.id] = false;
+      }
+    },
+
     async saveSchedule(inj) {
       const raw = this.scheduleDraft[inj.id];
       const minutes = Number(raw);
@@ -702,9 +759,7 @@ document.addEventListener('alpine:init', () => {
           this.scheduleErrors[inj.id] = 'Schedule change failed. ' + detail;
           return;
         }
-        const updated = await r.json();
-        const idx = this.injects.findIndex(i => i.id === updated.id);
-        if (idx !== -1) this.injects[idx] = { ...this.injects[idx], ...updated };
+        await this.confirmTime(inj, await r.json(), 'release_offset_minutes');
         this.scheduleDraft = { ...this.scheduleDraft, [inj.id]: '' };
       } catch {
         this.scheduleErrors[inj.id] = 'Could not confirm the schedule change. Refresh to check the current schedule.';
@@ -721,6 +776,7 @@ document.addEventListener('alpine:init', () => {
 
     async load(current = () => !this.destroyed) {
       const initialIds = new Set(this.injects.map(row => row.id));
+      const beforeRead = this.timeSaveVersion;
       const [er, mr, ir, rr, cr, sir, ur, pr] = await Promise.all([
         snapshot(`/exercises/${exerciseId}`),
         snapshot(`/exercises/${exerciseId}/members`),
@@ -735,10 +791,18 @@ document.addEventListener('alpine:init', () => {
       if (er.data) this.exercise = er.data;
       if (mr.data) this.members = mr.data;
       if (ir.data) {
-        // Creation sends no socket frame. Preserve only additions made during this read.
         const rows = new Map(ir.data.map(row => [row.id, row]));
         for (const row of this.injects) {
-          if (!initialIds.has(row.id) && !rows.has(row.id)) rows.set(row.id, row);
+          const fresh = rows.get(row.id);
+          if (!fresh) {
+            // Creation sends no socket frame. Preserve only additions made during this read.
+            if (!initialIds.has(row.id)) rows.set(row.id, row);
+          } else if (fresh.state === 'pending' && row.state === 'pending' && this.timeSaves[row.id]) {
+            // Keep unrelated changes from the server, including the other time field.
+            for (const [field, version] of Object.entries(this.timeSaves[row.id])) {
+              if (version > beforeRead) fresh[field] = row[field];
+            }
+          }
         }
         this.injects = [...rows.values()];
       }
@@ -808,7 +872,12 @@ document.addEventListener('alpine:init', () => {
           }
           if (msg.type === 'inject_updated') {
             const idx = this.injects.findIndex(i => i.id === msg.payload.id);
-            if (idx !== -1) this.injects[idx] = { ...this.injects[idx], ...msg.payload };
+            // These are full facilitator frames. A cleared label is omitted on the wire.
+            if (idx !== -1) this.injects[idx] = {
+              ...this.injects[idx],
+              ...msg.payload,
+              scenario_time_offset_minutes: msg.payload.scenario_time_offset_minutes ?? null,
+            };
           }
           if (msg.type === 'inject_comment_created') {
             this.upsertComment(msg.payload);
@@ -820,7 +889,7 @@ document.addEventListener('alpine:init', () => {
               state: msg.payload.new_state || msg.payload.state,
             };
             this._startClock();
-            document.dispatchEvent(new CustomEvent('dt:exercises-changed'));
+            document.dispatchEvent(new CustomEvent('dt:exercises-changed', { detail: msg }));
           }
           if (msg.type === 'assessment_ready') {
             this.assessments[msg.payload.response_id] = msg.payload.assessment;
@@ -889,6 +958,9 @@ document.addEventListener('alpine:init', () => {
       payload.append('content', this.newContent);
       payload.append('group_id', this.newGroup || '');
       payload.append('sequence_order', String(this.injects.length));
+      if (this.newScenarioMinutes !== '') {
+        payload.append('scenario_time_offset_minutes', String(Number(this.newScenarioMinutes)));
+      }
       if (this.newAttachment) payload.append('attachment', this.newAttachment);
       const r = await apiFetch(`/exercises/${exerciseId}/injects`, {
         method: 'POST',
@@ -896,6 +968,7 @@ document.addEventListener('alpine:init', () => {
       });
       if (r && r.ok) {
         this.upsertCreatedInject(await r.json());
+        this.newScenarioMinutes = '';
         this.newTitle = ''; this.newContent = ''; this.newGroup = ''; this.newAttachment = null;
         if (this.$refs.injectAttachment) this.$refs.injectAttachment.value = '';
       }
