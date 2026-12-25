@@ -9,6 +9,8 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import engine
+from app.models.inject import InjectState
+from app.scenario_time import format_scenario_time
 from app.schemas.api import AssessmentPublic, ExecutiveSummaryPublic, SuggestedInjectPublic
 from app.services import llm_settings_service
 from app.services.domain_events import (
@@ -147,6 +149,10 @@ async def _assess_response_result(session, response, inject, definition):
         return None, False
 
     cached, selected_line = _build_context(inject, definition, response)
+    if inject.state != InjectState.pending:
+        story_time = format_scenario_time(inject.scenario_time_offset_minutes)
+        if story_time is not None:
+            cached += f"\nScenario {story_time} (narrative time, independent of exercise duration)"
     user_prompt = (
         f"Participant response:\n{response.content}{selected_line}\n\n"
         "Assess this response. Reply as JSON with keys: "
@@ -418,13 +424,19 @@ def _build_summary_context(report: dict) -> tuple[str, str]:
     teams = ", ".join(t["label"] for t in report["teams"]) or "All participants"
     cached = f"Scenario: {sc['title']}\n{sc['description'] or ''}\nParticipant teams: {teams}"
 
+    def story_time(row: dict) -> str:
+        label = format_scenario_time(row.get("scenario_time_offset_minutes"))
+        return f" [Scenario {label}, narrative time]" if label is not None else ""
+
     decisions: list[str] = []
     for inj in report["injects"]:
-        decisions.append(f"Inject '{inj['title']}':")
+        decisions.append(f"Inject '{inj['title']}'{story_time(inj)}:")
         for r in inj["responses"]:
             q = f" [{r['decision_quality']}]" if r["decision_quality"] else ""
             decisions.append(f"- {r['author']}{q}: {r['content']}")
-    comms = [f"- [{c['direction']}] {c['subject']}" for c in report["communications"]]
+    comms = [
+        f"- [{c['direction']}] {c['subject']}{story_time(c)}" for c in report["communications"]
+    ]
     debrief = report["debrief"]["debrief_notes"] or "None"
 
     user_prompt = (

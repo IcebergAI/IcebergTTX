@@ -98,6 +98,10 @@
               <span class="text-[14px] font-semibold" x-text="inj.title"></span>
               <span class="mono text-[11px] text-muted"
                     x-text="'released ' + fmtTime(inj.released_at) + ' · ' + inj.released_by"></span>
+              <template x-if="fmtScenarioTime(inj.scenario_time_offset_minutes)">
+                <span class="mono text-[11px]"
+                      x-text="'Scenario ' + fmtScenarioTime(inj.scenario_time_offset_minutes)"></span>
+              </template>
             </div>
             <template x-if="!inj.responses.length">
               <p class="text-[12px] text-muted mt-1">No responses recorded.</p>
@@ -140,6 +144,10 @@
                   <span class="text-muted" x-text="'· ' + c.external_entity"></span>
                 </template>
                 <span class="mono text-[11px] text-muted" x-text="fmtTime(c.sent_at)"></span>
+                <template x-if="fmtScenarioTime(c.scenario_time_offset_minutes)">
+                  <span class="mono text-[11px]"
+                        x-text="'Scenario ' + fmtScenarioTime(c.scenario_time_offset_minutes)"></span>
+                </template>
               </div>
               <p x-show="c.body" class="whitespace-pre-wrap mt-0.5" x-text="c.body"></p>
             </div>

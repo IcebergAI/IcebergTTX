@@ -341,7 +341,17 @@ async def build_timeline(
             )
         )
 
+    # Scenario time describes the linked inject. It never advances with a delayed
+    # communication or response, and never participates in chronological ordering.
+    scenario_times = {
+        inject.id: inject.scenario_time_offset_minutes
+        for inject in bundle.injects
+        if inject.id is not None and inject.scenario_time_offset_minutes is not None
+    }
     events.sort(key=lambda e: e["_sort"])
     for e in events:
         del e["_sort"]
+        inject_id = e.get("inject_id", e.get("triggered_by_inject_id"))
+        if inject_id is not None and inject_id in scenario_times:
+            e["scenario_time_offset_minutes"] = scenario_times[inject_id]
     return events
