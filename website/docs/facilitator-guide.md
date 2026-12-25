@@ -139,8 +139,10 @@ dismiss from the right pane. The **Flagged** filter surfaces responses the AI ra
 ### 7. Simulate communications
 
 The **Communications** inbox is a two-pane inbox/outbox for regulator, press, and
-executive messages. Click **Inject inbound** to send a message from an external entity to
-specific teams during the exercise.
+executive messages. Click **Inject inbound** to send a message from an external entity.
+Under **To teams**, tick the teams you want to reach or leave all boxes unticked for
+**All teams**. This reaches participants assigned to a team. Participants without a
+team receive the message only if the scenario has no teams.
 
 ![The simulated communications inbox](assets/communications.png){ .shot }
 

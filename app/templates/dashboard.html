@@ -27,7 +27,7 @@
              x-text="(ex.scenario_title || '') + (ex.started_at ? ' · started ' + fmtTime(ex.started_at) : '')"></p>
           <div class="flex items-center gap-4 mt-4 text-[12.5px] text-muted">
             <span><span class="mono text-ink" x-text="elapsedFor(ex)"></span> elapsed</span>
-            <span x-show="ex.current_node_id">Current node <span class="mono text-ink" x-text="ex.current_node_id"></span></span>
+            <span class="mono text-ink" x-text="'EX-' + padId(ex.id, 3)"></span>
           </div>
         </div>
         <a :href="isF ? '/exercises/' + ex.id + '/facilitate' : '/exercises/' + ex.id + '/participate'"
