@@ -9,9 +9,11 @@ a lie the client cannot take back — but that was a convention re-implemented a
 sites and enforced only by reading the code carefully. Here it is structural:
 
     record(session, ev)   -> appends to session.info["domain_events"].pending
-    <BEFORE COMMIT>       -> each pending event is published on the bus, in-transaction
+    <SAVEPOINT>           -> remember the pending length; rollback trims to that mark
+    <RELEASE SAVEPOINT>   -> keep the events pending in their original order
+    <BEFORE ROOT COMMIT>  -> each pending event is published on the bus, in-transaction
     <COMMIT>              -> SQLAlchemy's after_commit promotes pending -> committed
-    <ROLLBACK>            -> after_soft_rollback discards pending
+    <ROOT ROLLBACK>       -> after_transaction_end discards pending
     await dispatch(...)   -> drains *committed* only, on this replica
 
 ``dispatch`` cannot send an uncommitted event, because the only thing that can ever move
@@ -47,7 +49,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import event, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, SessionTransaction
 
 from app.services import pg_bus
 
@@ -177,6 +179,7 @@ _KEY = "domain_events"
 class _Buffer:
     pending: list[DomainEvent] = field(default_factory=list)
     committed: list[DomainEvent] = field(default_factory=list)
+    savepoints: dict[SessionTransaction, int] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return bool(self.pending or self.committed)
@@ -218,6 +221,13 @@ def record(session: AsyncSession, ev: DomainEvent) -> None:
     _buffer(session).pending.append(ev)
 
 
+@event.listens_for(Session, "after_transaction_create")
+def _mark_savepoint(session: Session, transaction: SessionTransaction) -> None:
+    if transaction.nested:
+        buf = _buffer(session)
+        buf.savepoints[transaction] = len(buf.pending)
+
+
 @event.listens_for(Session, "before_commit")
 def _publish_on_commit(session: Session) -> None:
     """Put every pending event on the bus, inside the transaction that is committing.
@@ -229,7 +239,7 @@ def _publish_on_commit(session: Session) -> None:
     lost, which is the bug class this whole seam exists to close.
     """
     buf = session.info.get(_KEY)
-    if buf is None or not buf.pending:
+    if buf is None or not buf.pending or session.in_nested_transaction():
         return
     connection = session.connection()
     for ev in buf.pending:
@@ -250,26 +260,33 @@ def _publish_on_commit(session: Session) -> None:
 @event.listens_for(Session, "after_commit")
 def _promote_on_commit(session: Session) -> None:
     buf = session.info.get(_KEY)
-    if buf is None or not buf.pending:
+    if buf is None:
+        return
+    nested = session.get_nested_transaction()
+    if nested is not None:
+        # SQLAlchemy also fires after_commit for RELEASE SAVEPOINT. Forget only
+        # this mark: the parent can still roll back the entire pending suffix.
+        buf.savepoints.pop(nested)
         return
     buf.committed.extend(buf.pending)
     buf.pending.clear()
 
 
-@event.listens_for(Session, "after_soft_rollback")
-def _discard_on_rollback(session: Session, previous_transaction: Any) -> None:
-    """Drop events whose transaction did not survive.
-
-    Load-bearing, and the subtlest part of this module: a request session is reused
-    across several units of work, so an event stranded in ``pending`` by a rolled-back
-    one would otherwise be swept up by the *next* successful commit and broadcast — a
-    frame for something that never happened.
-    """
+@event.listens_for(Session, "after_transaction_end")
+def _discard_uncommitted(session: Session, transaction: SessionTransaction) -> None:
+    """Remove abandoned work on rollback or close, never an earlier real commit."""
     buf = session.info.get(_KEY)
-    if buf is None or not buf.pending:
+    if buf is None:
         return
-    logger.debug("discarding %d uncommitted domain event(s) after rollback", len(buf.pending))
-    buf.pending.clear()
+    if transaction.nested:
+        mark = buf.savepoints.pop(transaction, None)
+        if mark is not None:
+            del buf.pending[mark:]
+    elif transaction.parent is None:
+        # Successful root commits already promoted their events. Ignore internal
+        # flush transactions, which have a parent but are not savepoints.
+        buf.pending.clear()
+        buf.savepoints.clear()
 
 
 # ── Subscribers ───────────────────────────────────────────────────────────────
@@ -354,7 +371,7 @@ async def dispatch(session: AsyncSession) -> None:
     # Anything still pending belongs to a transaction that has not committed yet. Leave it
     # alone: it is not ours to send, and it is not ours to drop either — dropping would
     # destroy an event that is about to commit legitimately. If its unit of work is never
-    # committed, closing the session rolls it back and _discard_on_rollback clears it.
+    # committed, closing the session rolls it back and _discard_uncommitted clears it.
     if buf.pending:
         logger.debug(
             "dispatch called mid-transaction; %d event(s) still pending", len(buf.pending)

@@ -136,16 +136,22 @@ async def submit_response(
         from app.services.schedule_service import arm_cursor_reached_injects
 
         await arm_cursor_reached_injects(session, exercise)
+        if exercise.llm_enabled:
+            from app.services.llm_service import queue_llm_pipeline
+
+            # The assessment and the response share one commit. A duplicate
+            # queueing lock is handled inside queue_llm_pipeline's savepoint.
+            await queue_llm_pipeline(session, response.id, inject_id, exercise_id)
         await session.commit()
-    except HTTPException:
-        await session.rollback()
-        raise
     except IntegrityError as exc:
         await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Response already submitted for this inject",
         ) from exc
+    except Exception:
+        await session.rollback()
+        raise
     await session.refresh(response)
     await dispatch(session)
 

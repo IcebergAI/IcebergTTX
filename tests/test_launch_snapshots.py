@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 from httpx import AsyncClient
+from sqlalchemy import text
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -22,6 +23,7 @@ from app.models.launch_snapshot import ExerciseLaunchSnapshot
 from app.models.scenario import Scenario
 from app.models.user import User, UserRole
 from app.schemas.scenario_json import InjectNode, ScenarioDefinition
+from app.services import task_queue
 from app.services.exercise_service import create_exercise, enrol_member, transition_state
 from app.services.inject_service import create_inject
 from app.services.launch_snapshot_service import (
@@ -347,6 +349,12 @@ async def _cleanup_persisted_draft(
     exercise_id: int,
 ) -> None:
     async with AsyncSession(engine, expire_on_commit=False) as cleanup:
+        # Queue rows from the committed launch have no cascading foreign key.
+        await (await cleanup.connection()).execute(
+            text("DELETE FROM procrastinate_jobs "
+                 "WHERE task_name=:task AND args->>'exercise_id'=:exercise"),
+            {"task": task_queue.TASK_RELEASE_INJECT, "exercise": str(exercise_id)},
+        )
         exercise = await cleanup.get(Exercise, exercise_id)
         if exercise is not None:
             await cleanup.delete(exercise)
