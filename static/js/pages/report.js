@@ -57,6 +57,9 @@ document.addEventListener('alpine:init', () => {
     applySummary(summary) {
       // The server stamps each generation in UTC. A delayed event must not replace a newer one.
       if (summary && this.summary && summary.generated_at < this.summary.generated_at) return;
+      // Saving an edit keeps the generation timestamp. Its original draft can arrive later.
+      if (summary && !summary.edited && this.summary?.edited
+          && summary.generated_at === this.summary.generated_at) return;
       // Keep edits made before or during reconnect, including a cleared draft.
       if (this.summaryText === (this.summary?.summary_text ?? '')) {
         this.summaryText = summary?.summary_text ?? '';
@@ -142,9 +145,12 @@ document.addEventListener('alpine:init', () => {
 
     async draftSummary() {
       if (this.destroyed || !this.available || this.summaryDrafting || this.summarySaving) return;
-      if (this.draftNotice && !confirm(
-        'The previous draft may still be running. Start another AI request?',
-      )) return;
+      const warnings = [];
+      if (this.draftNotice) warnings.push('The previous draft may still be running.');
+      if (this.summary?.edited) {
+        warnings.push('A new draft will replace your saved edits and may incur provider charges.');
+      }
+      if (warnings.length && !confirm(warnings.join(' ') + ' Start another AI request?')) return;
       this.summaryDrafting = true;
       this.draftNotice = '';
       this.error = '';

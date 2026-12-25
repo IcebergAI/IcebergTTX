@@ -383,6 +383,8 @@ document.addEventListener('alpine:init', () => {
     responses: [],
     comments: [],
     assessments: {},
+    followUpBusy: {},
+    followUpNotice: {},
     suggestedInjects: [],
     progression: { cursors: [], resolutions: [] },
     nodeMap: {},
@@ -434,6 +436,54 @@ document.addEventListener('alpine:init', () => {
       return live + '/' + this.injects.length;
     },
     get newAttachmentName() { return this.newAttachment ? this.newAttachment.name : ''; },
+    canCheckFollowUp(id) {
+      return !this.destroyed && !this.wsAccessDenied && this.exercise?.llm_enabled
+        && !!this.assessments[id]
+        && !this.suggestedInjects.some(s => s.triggered_by_response_id === id);
+    },
+
+    async checkFollowUp(id) {
+      if (!this.canCheckFollowUp(id) || this.followUpBusy[id]) return;
+      const assessment = this.assessments[id];
+      // A socket update may settle the suggestion or replace the assessment mid-read.
+      const current = () => this.canCheckFollowUp(id) && this.assessments[id] === assessment
+        && this.filteredResponses.some(row => row.id === id);
+      const path = `/exercises/${exerciseId}/responses/${id}`;
+      this.followUpBusy[id] = true;
+      this.followUpNotice[id] = 'Checking follow-up…';
+      let notice = 'Could not check follow-up.';
+      try {
+        const result = await readJson(await apiFetch(path + '/follow-up', {
+          signal: AbortSignal.timeout(10000),
+        }));
+        if (!current()) return;
+        switch (result?.status) {
+          case 'unavailable': notice = 'Follow-up unavailable.'; return;
+          case 'not_applicable': notice = 'No follow-up needed.'; return;
+          case 'running': notice = 'Follow-up in progress.'; return;
+          case 'complete': notice = 'Follow-up complete.'; return;
+          case 'retryable': break;
+          default: return;
+        }
+        if (!confirm('Retry this follow-up? Your AI provider may charge for another request.')) {
+          notice = 'Retry cancelled.';
+          return;
+        }
+        if (!current()) return;
+        this.followUpNotice[id] = 'Requesting follow-up…';
+        notice = 'Could not confirm the retry. Check again.';
+        const retry = await readJson(await apiFetch(path + '/assess', {
+          method: 'POST', signal: AbortSignal.timeout(10000),
+        }));
+        if (retry?.detail === 'Assessment queued') notice = 'Follow-up queued.';
+        if (retry?.detail === 'Assessment already queued') notice = 'Follow-up in progress.';
+        if (retry?.detail === 'Assessment already exists') notice = 'No retry queued. Check again.';
+      } finally {
+        this.followUpNotice[id] = current() ? notice : '';
+        this.followUpBusy[id] = false;
+      }
+    },
+
     get pendingSuggested() {
       return this.suggestedInjects.filter(s => s.status === 'pending_review');
     },

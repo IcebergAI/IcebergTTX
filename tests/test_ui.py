@@ -510,6 +510,76 @@ def test_facilitator_console_renders(page: Page):
     expect(page.locator("body")).to_contain_text("Injects")
 
 
+def test_facilitator_follow_up_requires_confirmed_retry(page: Page):
+    login_facilitator(page)
+    exercise_id = _make_exercise(page, _make_scenario(page))
+    path = f"/exercises/{exercise_id}"
+    started = api_post(page, f"{path}/start")
+    assert started.status == 200
+    exercise = {**started.json(), "llm_enabled": True}
+    page.route(_api_url(path), lambda route: route.fulfill(json=exercise))
+    responses = _api_url(f"{path}/responses")
+    row = f"{responses}/41"
+    # Feed the real console and its socket-open refresh without submitting to any provider.
+    response = {
+        "id": 41, "exercise_id": exercise_id, "inject_id": 7, "user_id": 3,
+        "content": "Review the timeline", "submitted_at": "2026-01-01T00:00:00Z",
+        "assessment_id": 52,
+    }
+    assessment = {"id": 52, "response_id": 41, "assessment_text": "Timeline reviewed"}
+    page.route(responses, lambda route: route.fulfill(json=[response]))
+    page.route(f"{row}/assessment", lambda route: route.fulfill(json=assessment))
+    calls = []
+    status = "unavailable"
+    accept = False
+
+    def follow_up(route):
+        calls.append((route.request.method, route.request.url))
+        route.fulfill(json={"status": status})
+
+    def assess(route):
+        calls.append((route.request.method, route.request.url))
+        route.fulfill(status=202, json={"detail": "Assessment queued"})
+
+    def confirm(dialog):
+        calls.append((dialog.type, dialog.message))
+        if accept:
+            dialog.accept()
+        else:
+            dialog.dismiss()
+
+    page.route(f"{row}/follow-up", follow_up)
+    page.route("**/responses/*/assess", assess)
+    page.on("dialog", confirm)
+    page.goto(f"{BASE}{path}/facilitate")
+    pane = page.get_by_test_id("facilitator-pane-responses")
+    expect(pane.get_by_text("Timeline reviewed")).to_be_visible()
+    check = pane.get_by_role("button", name="Check follow-up")
+    result = pane.get_by_role("status")
+    lookup = ("GET", f"{row}/follow-up")
+    for status, message in [
+        ("unavailable", "Follow-up unavailable."),
+        ("not_applicable", "No follow-up needed."),
+        ("running", "Follow-up in progress."),
+        ("complete", "Follow-up complete."),
+    ]:
+        check.click()
+        expect(result).to_have_text(message)
+        assert calls == [lookup]
+        calls.clear()
+
+    status = "retryable"
+    for accept, message in [(False, "Retry cancelled."), (True, "Follow-up queued.")]:
+        check.click()
+        expect(result).to_have_text(message)
+        assert calls[0] == lookup
+        kind, warning = calls[1]
+        assert kind == "confirm"
+        assert "provider" in warning.lower() and "charge" in warning.lower()
+        assert calls[2:] == ([("POST", f"{row}/assess")] if accept else [])
+        calls.clear()
+
+
 def test_console_schedule_freeze_and_runtime_retry(page: Page):
     login_facilitator(page)
     exercise_id = _make_exercise(page, _make_scenario(page))

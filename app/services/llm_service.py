@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import Iterable
@@ -11,6 +12,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import engine
+from app.models.report_summary import ExecutiveSummary
 from app.schemas.api import AssessmentPublic, ExecutiveSummaryPublic, SuggestedInjectPublic
 from app.services import llm_settings_service
 from app.services.domain_events import (
@@ -200,20 +202,53 @@ def _needs_suggestion(definition, inject) -> bool:
     return bool(node and node.free_text_response)
 
 
-async def assessment_pipeline_complete(session: AsyncSession, response) -> bool:
-    """Manual retries should enqueue only unfinished work for the launched scenario."""
+async def _response_needs_suggestion(session: AsyncSession, response) -> bool:
     from app.models.inject import Inject
     from app.services.scenario_service import definition_for_exercise
 
+    inject = await session.get(Inject, response.inject_id)
+    if not inject or inject.exercise_id != response.exercise_id or not inject.scenario_node_id:
+        return False
+    definition = await definition_for_exercise(session, response.exercise_id)
+    return _needs_suggestion(definition, inject)
+
+
+async def assessment_pipeline_complete(session: AsyncSession, response) -> bool:
+    """Manual retries should enqueue only unfinished work for the launched scenario."""
     if await _existing_assessment(session, response, repair=True) is None:
         return False
     if await _existing_suggestion(session, response.id) is not None or active_provider() is None:
         return True
-    inject = await session.get(Inject, response.inject_id)
-    if not inject or inject.exercise_id != response.exercise_id or not inject.scenario_node_id:
-        return True
-    definition = await definition_for_exercise(session, response.exercise_id)
-    return not _needs_suggestion(definition, inject)
+    return not await _response_needs_suggestion(session, response)
+
+
+FollowUpStatus = Literal["unavailable", "not_applicable", "running", "complete", "retryable"]
+
+
+def _assessment_key(response_id: int) -> str:
+    return f"assess:{response_id}"
+
+
+async def follow_up_status(
+    session: AsyncSession, response, *, llm_enabled: bool
+) -> FollowUpStatus:
+    """Inspect one saved assessment on demand, without repairing pointers or queueing work."""
+    from app.services import task_queue
+
+    if not llm_enabled:
+        return "unavailable"
+    if await _existing_assessment(session, response) is None:
+        return "not_applicable"
+    if not await _response_needs_suggestion(session, response):
+        return "not_applicable"
+    # Read the result after the queue. A worker finishing between the reads
+    # must not make a just-saved suggestion look retryable.
+    running = await task_queue.job_in_flight(session, _assessment_key(response.id))
+    if await _existing_suggestion(session, response.id) is not None:
+        return "complete"
+    if active_provider() is None:
+        return "unavailable"
+    return "running" if running else "retryable"
 
 
 async def _assess_response_result(session, response, inject, definition, *, worker_owned=False):
@@ -426,7 +461,7 @@ async def queue_llm_pipeline(
     return await task_queue.defer_job_once(
         session,
         task_queue.TASK_ASSESS_RESPONSE,
-        queueing_lock=f"assess:{response_id}",
+        queueing_lock=_assessment_key(response_id),
         args={
             "response_id": response_id,
             "inject_id": inject_id,
@@ -515,16 +550,31 @@ def _build_summary_context(report: dict) -> tuple[str, str]:
     return cached, user_prompt
 
 
-async def generate_executive_summary(session, exercise_id: int, *, worker_owned=False):
-    """Generate (or regenerate) the executive summary for one exercise. Upserts the
-    single ExecutiveSummary row and resets ``edited``. Returns None when disabled."""
-    from app.models.report_summary import ExecutiveSummary
-    from app.services.report_service import build_report
+def _summary_revision(row: ExecutiveSummary | None) -> str | None:
+    """Identify the saved revision without copying report text into the job table."""
+    if row is None:
+        return None
+    # Repeated saves leave generated_at unchanged and edited=True.
+    content = json.dumps([row.id, row.generated_at.isoformat(), row.edited, row.summary_text])
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
+async def generate_executive_summary(
+    session, exercise_id: int, *, worker_owned=False, requested_revision: str | None = None
+):
+    """Replace only the revision the facilitator asked to redraft."""
+    from app.services.report_service import build_report, executive_summary_for_exercise
 
     provider = active_provider()
     if provider is None:
         return None
 
+    previous = await executive_summary_for_exercise(session, exercise_id)
+    revision = _summary_revision(previous)
+    if worker_owned and revision != requested_revision:
+        # An edit while queued, a retried job that already saved, or an old
+        # unversioned job targeting an existing summary. Avoid a provider call.
+        return previous
     report = await build_report(session, exercise_id)
     if report is None:
         return None
@@ -534,11 +584,18 @@ async def generate_executive_summary(session, exercise_id: int, *, worker_owned=
         await session.commit()
     text = (await _call(provider, _SUMMARY_SYSTEM, cached, user_prompt)).strip()
 
+    # Read fresh values even if the worker identity map still holds the first
+    # snapshot. Only this short write transaction locks a row.
     existing = (
         await session.exec(
-            select(ExecutiveSummary).where(ExecutiveSummary.exercise_id == exercise_id)
+            select(ExecutiveSummary)
+            .where(ExecutiveSummary.exercise_id == exercise_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).first()
+    if _summary_revision(existing) != revision:
+        return existing
     if existing is not None:
         existing.summary_text = text
         existing.llm_model = provider.llm_model_label
@@ -591,26 +648,31 @@ async def queue_summary_pipeline(session: AsyncSession, exercise_id: int) -> boo
     within one process.
     """
     from app.services import task_queue
+    from app.services.report_service import executive_summary_for_exercise
 
+    revision = _summary_revision(await executive_summary_for_exercise(session, exercise_id))
+    args: dict[str, int | str] = {"exercise_id": exercise_id}
+    if revision is not None:
+        args["requested_revision"] = revision
     return await task_queue.defer_job_once(
         session,
         task_queue.TASK_GENERATE_SUMMARY,
         queueing_lock=f"summary:{exercise_id}",
-        args={"exercise_id": exercise_id},
+        args=args,
     )
 
 
-async def run_summary_pipeline(exercise_id: int) -> None:
+async def run_summary_pipeline(exercise_id: int, *, requested_revision: str | None = None) -> None:
     """Background task (#113): draft the after-action executive summary."""
     try:
-        return await _run_summary_pipeline(exercise_id)
+        return await _run_summary_pipeline(exercise_id, requested_revision=requested_revision)
     except Exception:
         failure = RuntimeError("LLM summary pipeline failed")
     # Raise outside the handler so the queue cannot log the original exception chain.
     raise failure
 
 
-async def _run_summary_pipeline(exercise_id: int) -> None:
+async def _run_summary_pipeline(exercise_id: int, *, requested_revision: str | None = None) -> None:
     if active_provider() is None:
         logger.info("Summary pipeline skipped: no AI provider configured (LLM_PROVIDER)")
         return
@@ -622,7 +684,9 @@ async def _run_summary_pipeline(exercise_id: int) -> None:
         # Gate on the exercise's own AI opt-in too, matching the assessment path.
         if not exercise or not exercise.llm_enabled:
             return
-        await generate_executive_summary(session, exercise_id, worker_owned=True)
+        await generate_executive_summary(
+            session, exercise_id, worker_owned=True, requested_revision=requested_revision
+        )
 
 
 def summary_payload(s) -> dict:

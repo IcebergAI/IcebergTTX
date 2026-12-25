@@ -16,7 +16,11 @@ pytestmark = pytest.mark.parametrize(
             {"response_id": 1, "inject_id": 2, "exercise_id": 3},
             "_run_llm_pipeline",
         ),
-        (task_queue.generate_summary, {"exercise_id": 3}, "_run_summary_pipeline"),
+        (
+            task_queue.generate_summary,
+            {"exercise_id": 3, "requested_revision": "saved-revision"},
+            "_run_summary_pipeline",
+        ),
     ],
 )
 

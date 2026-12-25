@@ -138,8 +138,11 @@ dismiss from the right pane. The **Flagged** filter surfaces responses the AI ra
 
 Long responses and reports may be excerpted for the model. The exercise keeps the full
 responses. Check suggestions against the original evidence before approving them.
-A saved assessment can survive a failed suggestion. The owner can use the
-[assessment endpoint](deployment.md#ai-jobs-and-exercise-timing) to retry the missing step.
+A saved assessment can survive a failed suggestion. Select **Check follow-up** on
+the assessment to view its status. This check makes no AI request. If a free-text
+step is missing its suggestion, the owner can confirm a retry. The provider may
+charge for that request. A saved or dismissed suggestion is never regenerated here.
+The [assessment endpoint](deployment.md#ai-jobs-and-exercise-timing) supports the same retry.
 
 ### 7. Simulate communications
 
@@ -185,6 +188,10 @@ The **Report** page (`/exercises/{id}/report`) assembles a shareable after-actio
   enabled on the exercise) and facilitator-editable
 - **Decision summary** — released injects in order, with responses and assessments
 - **Communications log** and the **debrief** (scenario prompts + your notes)
+
+**Redraft with AI** asks for confirmation before replacing saved edits. If you save
+another edit while a request waits or runs, that edit takes precedence. A provider
+may still charge for work already started.
 
 Use **Print / PDF** to hand it out, or download the Markdown via **`/report.md`**.
 
