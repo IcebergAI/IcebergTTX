@@ -1,10 +1,8 @@
-"""
-Playwright UI tests — requires the dev server running on port 8765:
-  uvicorn app.main:app --port 8765
+"""Run against a dedicated dev server using a disposable test database.
 
-Seed users are created by conftest (see below). Run with:
-  pytest tests/test_ui.py -v
-  pytest tests/test_ui.py --headed -v    # watch the browser
+Set DATABASE_URL_OVERRIDE_FOR_TESTS to the server's database URL, then run:
+  ICEBERG_TTX_UI_BASE=http://127.0.0.1:8765 pytest -n0 tests/test_ui.py -v
+Add --headed to watch the browser.
 """
 import json
 import os
@@ -12,13 +10,11 @@ import re
 
 import pytest
 
-httpx = pytest.importorskip("httpx")
-BASE = os.environ.get("ICEBERG_TTX_UI_BASE", "http://localhost:8765").rstrip("/")
+BASE = os.environ.get("ICEBERG_TTX_UI_BASE", "").rstrip("/")
+if not BASE:
+    pytest.skip("Set ICEBERG_TTX_UI_BASE to run the browser suite", allow_module_level=True)
 
-try:
-    httpx.get(f"{BASE}/login", timeout=1.0)
-except Exception:
-    pytest.skip("Playwright UI tests require the dev server on port 8765", allow_module_level=True)
+pytestmark = pytest.mark.usefixtures("seed_playwright_users")
 
 sync_api = pytest.importorskip("playwright.sync_api")
 Browser = sync_api.Browser
@@ -225,6 +221,107 @@ def test_scenario_editor_preserves_branch_targets(page: Page):
     assert options[0]["next_inject_id"] == "inject_02"
 
 
+def test_scenario_editing_follows_the_first_revision(page: Page):
+    login_facilitator(page)
+    original = _make_scenario(page)
+    _make_exercise(page, original)
+    page.goto(f"{BASE}/scenarios/{original}/edit")
+    title = page.get_by_test_id("scenario-title")
+    expect(title).to_have_value("UI Test Scenario")
+    title.fill("Second run")
+    page.get_by_test_id("scenario-save-top").click()
+    expect(page.locator("#scenario-form-success")).to_contain_text("new revision")
+    revision = int(page.url.split("/")[-2])
+    assert revision != original
+    title.fill("Revised title")
+    page.get_by_test_id("scenario-save-top").click()
+    expect(page.locator("#scenario-form-success")).to_have_text("Saved successfully.")
+    page.reload()
+    expect(title).to_have_value("Revised title")
+    initial = api_get(page, f"/scenarios/{original}").json()
+    assert initial["definition"]["title"] == "UI Test Scenario"
+
+
+def test_scenario_save_reports_validation_errors_and_allows_retry(page: Page):
+    login_facilitator(page)
+    scenario = _make_scenario(page)
+    page.goto(f"{BASE}/scenarios/{scenario}/edit")
+    title = page.get_by_test_id("scenario-title")
+    expect(title).to_have_value("UI Test Scenario")
+    title.fill("Keep my draft")
+    page.route(
+        f"**/api/scenarios/{scenario}",
+        lambda route: route.fulfill(
+            status=422,
+            json={"detail": [{"loc": ["body", "title"], "msg": "Invalid title"}]},
+        ),
+        times=1,
+    )
+    save = page.get_by_test_id("scenario-save-top")
+    save.click()
+    expect(page.locator("#scenario-form-error")).to_have_text("title: Invalid title")
+    expect(title).to_have_value("Keep my draft")
+    save.click()
+    expect(page.locator("#scenario-form-success")).to_have_text("Saved successfully.")
+    expect(page.locator("#scenario-form-error")).to_be_hidden()
+
+
+def test_scenario_removal_and_option_validation(page: Page):
+    login_facilitator(page)
+    scenario = _make_scenario(page)
+    page.goto(f"{BASE}/scenarios/{scenario}/edit")
+    outline = page.get_by_test_id("scenario-outline")
+    outline.get_by_text("Containment").click()
+    title = page.get_by_test_id("inject-title")
+    title.fill("Updated containment")
+    remove = page.get_by_test_id("remove-inject")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    remove.click()
+    expect(title).to_have_value("Updated containment")
+    outline.get_by_text("Initial Alert").click()
+    expect(page.get_by_test_id("option-next")).to_have_value("inject_02")
+    outline.get_by_text("Updated containment").click()
+    page.once("dialog", lambda dialog: dialog.accept())
+    remove.click()
+    expect(page.get_by_test_id("inject-outline-row")).to_have_count(1)
+    expect(page.get_by_test_id("option-next")).not_to_have_value("inject_02")
+    page.get_by_test_id("add-branch-option").click()
+    option = page.get_by_test_id("option-id").last
+    option.fill("Opt A")
+    option.blur()
+    expect(option).to_have_value("opt_a")
+    expect(page.get_by_test_id("scenario-readiness")).to_contain_text("duplicate option ID")
+    expect(page.get_by_test_id("scenario-save-top")).to_be_disabled()
+
+
+def test_long_scenario_keeps_selected_inject_in_view(page: Page):
+    login_facilitator(page)
+    definition = {
+        "title": "Long exercise",
+        "start_inject_id": "step-1",
+        "injects": [
+            {"id": f"step-{i}", "title": f"Step {i}", "content": "Check in.", "sequence_order": i}
+            for i in range(1, 41)
+        ],
+    }
+    response = api_post(page, "/scenarios/import", {"definition": definition})
+    assert response.status == 201
+    page.set_viewport_size({"width": 1440, "height": 830})
+    page.goto(f"{BASE}/scenarios/{response.json()['id']}/edit")
+    rows = page.get_by_test_id("inject-outline-row")
+    expect(rows).to_have_count(40)
+    rows.last.click()
+    expect(page.get_by_test_id("inject-id")).to_have_value("step-40")
+    expect(page.get_by_test_id("inject-title")).to_be_in_viewport()
+    expect(page.get_by_test_id("scenario-save-top")).to_be_in_viewport()
+    assert page.get_by_test_id("scenario-outline").evaluate("el => el.scrollTop > 0")
+    page.set_viewport_size({"width": 390, "height": 844})
+    rows.first.click()
+    expect(page.get_by_test_id("inject-id")).to_have_value("step-1")
+    expect(page.get_by_test_id("inject-title")).to_be_in_viewport()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
 def test_scenario_builder_creates_structured_scenario(page: Page):
     login_facilitator(page)
     page.goto(f"{BASE}/scenarios/new")
@@ -410,6 +507,58 @@ def test_facilitator_console_renders(page: Page):
     page.goto(f"{BASE}/exercises/{exercise_id}/facilitate")
     expect(page.locator("body")).not_to_contain_text("Internal Server Error")
     expect(page.locator("body")).to_contain_text("Injects")
+
+
+def test_console_navigation_and_live_rail_after_pause(page: Page):
+    login_facilitator(page)
+    exercise_id = _make_exercise(page, _make_scenario(page))
+    assert api_post(page, f"/exercises/{exercise_id}/start").ok
+    page.evaluate(f"document.cookie = 'dt_current_exercise={exercise_id}; path=/'")
+    page.goto(f"{BASE}/dashboard")
+    console = f"/exercises/{exercise_id}/facilitate"
+    link = page.locator(f'.rail-live-main[href="{console}"]')
+    expect(page.locator(".topbar")).to_be_visible()
+    link.click()
+    page.wait_for_url(f"{BASE}{console}")
+    expect(page.locator(".topbar")).to_have_count(0)
+    page.locator('.rail-link[href="/dashboard"]').click()
+    page.wait_for_url(f"{BASE}/dashboard")
+    expect(page.locator(".topbar")).to_be_visible()
+    expect(link).to_be_visible()
+    page.wait_for_function("document.querySelector('.app')._x_dataStack[0].wsConnected")
+    assert api_post(page, f"/exercises/{exercise_id}/pause").ok
+    expect(link).to_have_count(0)
+
+
+def test_late_navigation_cannot_replace_back_destination(page: Page):
+    login_facilitator(page)
+    page.locator('.rail-link[href="/scenarios"]').click()
+    page.wait_for_url(f"{BASE}/scenarios")
+    page.evaluate(
+        """async () => {
+          const original = window.fetch;
+          let release;
+          window.fetch = (url, options) => String(url).endsWith('/exercises')
+            && options?.headers?.Accept?.includes('text/html')
+            ? new Promise(resolve => { release = resolve; })
+            : original(url, options);
+          try {
+            const pending = softNavigate('/exercises');
+            const back = new Promise(resolve =>
+              document.addEventListener('dt:soft-navigated', resolve, {once: true}));
+            history.back();
+            await back;
+            release(new Response('<header class="topbar"></header><main>Late page</main>', {
+              headers: {'Content-Type': 'text/html'},
+            }));
+            await pending;
+          } finally {
+            window.fetch = original;
+          }
+        }"""
+    )
+    expect(page).to_have_url(f"{BASE}/dashboard")
+    expect(page.locator(".crumb-leaf")).to_have_text("Command center")
 
 
 def test_facilitator_console_mobile_panes_are_reachable_without_overflow(page: Page):

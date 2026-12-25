@@ -158,6 +158,7 @@ document.addEventListener('alpine:init', () => {
           await this._enrichAndAdd(inj);
         }
       }
+      if (this.destroyed) return;
       this.loading = false;
       this._nowMs = Date.now();
       this.clockInterval = setInterval(() => { this._nowMs = Date.now(); }, 1000);
@@ -630,7 +631,7 @@ document.addEventListener('alpine:init', () => {
     async init() {
       this.initResponsiveConsole();
       await this.load();
-      this.connectWs();
+      if (!this.destroyed) this.connectWs();
     },
 
     async load() {
@@ -659,6 +660,7 @@ document.addEventListener('alpine:init', () => {
       if (sir && sir.ok) this.suggestedInjects = await sir.json();
       if (ur && ur.ok) this.allUsers = await ur.json();
       if (pr && pr.ok) this.progression = await pr.json();
+      if (this.destroyed) return;
       if (this.exercise?.scenario_id) {
         const sr = await apiFetch(`/scenarios/${this.exercise.scenario_id}`);
         if (sr && sr.ok) {
@@ -674,6 +676,7 @@ document.addEventListener('alpine:init', () => {
     // One 1s tick drives both the pause-aware exercise clock and every scheduled-inject
     // countdown via `_nowMs` (a reactive dep of the getters). No per-second WS traffic.
     _startClock() {
+      if (this.destroyed) return;
       if (this.clockInterval) clearInterval(this.clockInterval);
       this._nowMs = Date.now();
       this.clockInterval = setInterval(() => { this._nowMs = Date.now(); }, 1000);

@@ -68,10 +68,10 @@ Full prose in the architecture doc § Testing; the traps:
   wrap every expected WS receive in `asyncio.wait_for` so a missing frame fails, not hangs.
 - Savepoint-rollback isolation; session-scoped client (one cookie jar). Parallel by
   default (`-n auto`, one container per xdist worker); debug with `pytest -n0`.
-- `tests/test_ui.py` (Playwright) **skips silently** without a server on `:8765` — green
-  local pytest does not mean it ran. Serve on `:8765` with
-  `DATABASE_URL_OVERRIDE_FOR_TESTS` pointed at the server's DB, else everything 403s.
-- Autouse fixtures in `conftest.py` must be **sync** — an async one fails all 35
+- `tests/test_ui.py` (Playwright) runs only with `ICEBERG_TTX_UI_BASE` set to a dedicated
+  dev server (e.g. `http://127.0.0.1:8765`). Point `DATABASE_URL_OVERRIDE_FOR_TESTS` at
+  its disposable database and run `uv run pytest -n0 tests/test_ui.py`.
+- Autouse fixtures in `conftest.py` must be **sync** — an async one fails all
   Playwright tests (`Runner.run() cannot be called from a running event loop`), CI-only.
 - Background tasks opening their own `AsyncSession(engine)` can't see uncommitted
   savepoint rows: monkeypatch that module's `AsyncSession` to the test session; assert on

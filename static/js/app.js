@@ -125,11 +125,20 @@ async function swapMainContent(nextDoc, nextUrl, replaceState = false) {
   return true;
 }
 
+// Clicks and history traversal share one ordering, including delayed view transitions.
+let navigationGeneration = 0;
+
 async function softNavigate(href, options = {}) {
+  const generation = ++navigationGeneration;
+  const fullNavigate = (target) => {
+    if (generation !== navigationGeneration) return;
+    if (options.replaceState) window.location.replace(target.href);
+    else window.location.assign(target.href);
+  };
   const url = new URL(href, window.location.href);
   const main = document.getElementById('app-main');
   if (!main) {
-    window.location.href = url.href;
+    fullNavigate(url);
     return;
   }
 
@@ -146,13 +155,20 @@ async function softNavigate(href, options = {}) {
     html = await resp.text();
     finalUrl = new URL(resp.url || url.href);
   } catch {
-    window.location.href = url.href;
+    fullNavigate(url);
     return;
   }
 
+  if (generation !== navigationGeneration) return;
   const nextDoc = new DOMParser().parseFromString(html, 'text/html');
+  // The facilitator console replaces the shell topbar outside #app-main.
+  if (!!document.querySelector('.topbar') !== !!nextDoc.querySelector('.topbar')) {
+    fullNavigate(finalUrl);
+    return;
+  }
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const update = async () => {
+    if (generation !== navigationGeneration) return;
     main.classList.remove('is-leaving');
     const swapped = await swapMainContent(nextDoc, finalUrl, options.replaceState);
     if (!swapped) throw new Error('Soft navigation response did not include a main region.');
@@ -168,7 +184,7 @@ async function softNavigate(href, options = {}) {
       requestAnimationFrame(() => main.classList.remove('is-entering'));
     }
   } catch {
-    window.location.href = finalUrl.href;
+    fullNavigate(finalUrl);
   }
 }
 
@@ -290,6 +306,7 @@ const uiHelpers = {
 // are handled per-code in onclose (4001 -> re-auth, 4003 -> access-denied).
 
 function connectExerciseWs(exerciseId, component, { viewParams = false, onMessage = null } = {}) {
+  if (component.destroyed) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const params = new URLSearchParams();
   if (viewParams) {
@@ -440,6 +457,7 @@ document.addEventListener('alpine:init', () => {
     reconnectTimeout: null,
     destroyed: false,
     unreadRequestGeneration: 0,
+    exercisesRequestGeneration: 0,
 
     async init() {
       document.addEventListener('dt:soft-navigated', (event) => {
@@ -485,9 +503,11 @@ document.addEventListener('alpine:init', () => {
     },
 
     async refreshExercises() {
+      const generation = ++this.exercisesRequestGeneration;
       const er = await apiFetch('/exercises');
       if (!er || !er.ok) return;
       const exs = await readJson(er, []);
+      if (generation !== this.exercisesRequestGeneration || this.destroyed) return;
       this.liveExercises = exs.filter(e => e.state === 'active');
       this.syncExerciseWs();
     },
@@ -511,6 +531,9 @@ document.addEventListener('alpine:init', () => {
         viewParams: true,
         onMessage: (msg) => {
           if (msg.type === 'communication_received') this.refreshUnread();
+          if (msg.type === 'exercise_state_change') {
+            document.dispatchEvent(new CustomEvent('dt:exercises-changed'));
+          }
         },
       });
     },

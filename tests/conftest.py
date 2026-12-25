@@ -64,44 +64,42 @@ from app.services import domain_events  # noqa: E402
 from app.services.auth_service import create_access_token, hash_password  # noqa: E402
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def seed_playwright_users():
-    """Seed facilitator@deep.test and participant@deep.test into the live dev server.
+    """Seed only the explicitly selected Playwright server and its test database."""
+    import httpx
 
-    These are used by Playwright UI tests in test_ui.py. Silently no-ops if the
-    server is not running on port 8765 (409 Conflict if users already exist is ignored).
-    """
-    try:
-        import httpx
-        base = os.environ.get("ICEBERG_TTX_UI_BASE", "http://localhost:8765").rstrip("/")
-        for email, name, role, team in [
-            ("facilitator@deep.test", "Test Facilitator", "facilitator", None),
-            ("participant@deep.test", "Test Participant", "participant", "it_ops"),
-        ]:
-            httpx.post(
-                f"{base}/api/auth/register",
-                json={"email": email, "display_name": name, "password": "password1234",
-                      "role": role, **({"team": team} if team else {})},
-                timeout=2.0,
-            )
+    if not _database_override:
+        pytest.fail("Point DATABASE_URL_OVERRIDE_FOR_TESTS at the UI server's test database")
+    base = os.environ["ICEBERG_TTX_UI_BASE"].rstrip("/")
+    for email, name, role, team in [
+        ("facilitator@deep.test", "Test Facilitator", "facilitator", None),
+        ("participant@deep.test", "Test Participant", "participant", "it_ops"),
+    ]:
+        response = httpx.post(
+            f"{base}/api/auth/register",
+            json={"email": email, "display_name": name, "password": "password1234",
+                  "role": role, **({"team": team} if team else {})},
+            timeout=2.0,
+        )
+        if response.status_code != 409:
+            response.raise_for_status()
 
-        async def promote_facilitator() -> None:
-            from sqlmodel import select
+    async def promote_facilitator() -> None:
+        from sqlmodel import select
 
-            async with AsyncSession(engine) as ui_session:
-                facilitator = (
-                    await ui_session.exec(
-                        select(User).where(User.email == "facilitator@deep.test")
-                    )
-                ).one()
-                facilitator.role = UserRole.facilitator
-                facilitator.is_admin = True
-                ui_session.add(facilitator)
-                await ui_session.commit()
+        async with AsyncSession(engine) as ui_session:
+            facilitator = (
+                await ui_session.exec(
+                    select(User).where(User.email == "facilitator@deep.test")
+                )
+            ).one()
+            facilitator.role = UserRole.facilitator
+            facilitator.is_admin = True
+            ui_session.add(facilitator)
+            await ui_session.commit()
 
-        asyncio.run(promote_facilitator())
-    except Exception:
-        pass
+    asyncio.run(promote_facilitator())
 
 
 @pytest.fixture(autouse=True)

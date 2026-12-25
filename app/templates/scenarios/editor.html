@@ -14,12 +14,10 @@
     gap: 16px;
     align-items: start;
   }
-  .scenario-rail {
-    position: sticky;
-    top: 24px;
-  }
   .scenario-editor-main {
     min-width: 0;
+    scroll-margin-top: 64px;
+    container-type: inline-size;
   }
   .scenario-panel {
     background: var(--paper);
@@ -110,12 +108,57 @@
   html[data-theme="dark"] .target-chip {
     background: #26241f;
   }
+  @container (max-width: 560px) {
+    .scenario-editor-head { flex-direction: column; }
+    .scenario-editor-head > div { max-width: 100%; }
+    .branch-row { grid-template-columns: 1fr; }
+  }
+  @media screen and (min-width: 821px) {
+    .scenario-builder > * {
+      overflow-y: auto;
+      scroll-padding-top: 64px;
+    }
+    .inject-list-head,
+    .scenario-editor-head,
+    .scenario-rail.right > .scenario-panel > :first-child {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      background: var(--paper);
+      padding-block: 6px;
+    }
+    .scenario-editor-main { scroll-padding-top: 180px; }
+  }
+  @media screen and (max-height: 610px) {
+    .scenario-editor-head { position: static; }
+    .scenario-editor-main { scroll-padding-top: 0; }
+  }
+  @media screen and (min-width: 1181px) {
+    /* Leave the shell topbar, title, alerts and save controls outside the scrollers. */
+    .scenario-workspace {
+      height: calc(100dvh - 52px);
+      padding-block: 20px;
+      display: flex;
+      flex-direction: column;
+    }
+    .scenario-builder {
+      flex: 1;
+      grid-template-rows: minmax(0, 1fr);
+      min-height: 280px;
+      align-items: stretch;
+    }
+    .scenario-workspace > .scenario-actions { padding-bottom: 0; }
+  }
+  @media screen and (min-width: 821px) and (max-width: 1180px) {
+    .scenario-builder > :not(.right) { max-height: calc(100dvh - 80px); }
+    .scenario-rail.right { overflow: visible; }
+    .scenario-rail.right > .scenario-panel > :first-child { position: static; }
+  }
   @media (max-width: 1180px) {
     .scenario-builder {
       grid-template-columns: 230px minmax(0, 1fr);
     }
     .scenario-rail.right {
-      position: static;
       grid-column: 1 / -1;
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -132,7 +175,6 @@
       display: block;
     }
     .scenario-rail {
-      position: static;
       margin-bottom: 14px;
     }
     .scenario-rail.right > * + * {
@@ -192,7 +234,7 @@
         <div class="smallcaps text-muted px-1 mb-2">Builder</div>
         <div class="space-y-1">
           <button type="button"
-                  @click="activePanel = 'scenario'"
+                  @click="showPanel('scenario')"
                   class="builder-nav-item text-left px-3 py-2"
                   :class="{ 'is-active': activePanel === 'scenario' }"
                   data-testid="nav-scenario">
@@ -205,7 +247,7 @@
           </button>
 
           <button type="button"
-                  @click="activePanel = 'teams'"
+                  @click="showPanel('teams')"
                   class="builder-nav-item text-left px-3 py-2"
                   :class="{ 'is-active': activePanel === 'teams' }"
                   data-testid="nav-teams">
@@ -219,7 +261,7 @@
         </div>
 
         <div class="border-t rule mt-3 pt-3">
-          <div class="flex items-center justify-between px-1 mb-2">
+          <div class="inject-list-head flex items-center justify-between px-1 mb-2">
             <div class="smallcaps text-muted">Injects</div>
             <button type="button" @click="addInject()"
                     class="smallcaps text-muted hover:text-ink">+ Add</button>
@@ -262,10 +304,10 @@
     </aside>
 
     <!-- Focused center editor -->
-    <main class="scenario-editor-main">
+    <main class="scenario-editor-main" x-ref="editor" data-testid="scenario-editor-main">
       <!-- Scenario details -->
       <section x-show="activePanel === 'scenario'" class="scenario-panel p-5" data-testid="scenario-details-panel">
-        <div class="flex items-start justify-between gap-4 mb-5">
+        <div class="scenario-editor-head flex items-start justify-between gap-4 mb-5">
           <div>
             <div class="smallcaps text-muted">Scenario brief</div>
             <h2 class="text-[20px] font-semibold tracking-tight mt-1">Define the operating context</h2>
@@ -354,7 +396,7 @@
 
       <!-- Teams -->
       <section x-show="activePanel === 'teams'" class="scenario-panel p-5" data-testid="scenario-teams-panel">
-        <div class="flex items-start justify-between gap-4 mb-5">
+        <div class="scenario-editor-head flex items-start justify-between gap-4 mb-5">
           <div>
             <div class="smallcaps text-muted">Participant teams</div>
             <h2 class="text-[20px] font-semibold tracking-tight mt-1">Create routing groups</h2>
@@ -402,7 +444,7 @@
       <!-- Active inject editor -->
       <template x-if="activePanel === 'injects' && activeInject">
         <section class="scenario-panel p-5" data-testid="scenario-inject-panel">
-          <div class="flex items-start justify-between gap-4 mb-5">
+          <div class="scenario-editor-head flex items-start justify-between gap-4 mb-5">
             <div class="min-w-0">
               <div class="smallcaps text-muted">Inject editor</div>
               <h2 class="text-[20px] font-semibold tracking-tight mt-1 truncate"
@@ -416,7 +458,7 @@
                       class="btn btn-ghost h-8 px-3 text-[13px] disabled:opacity-40">Move up</button>
               <button type="button" @click="moveActiveInject(1)" :disabled="activeIndex >= form.injects.length - 1"
                       class="btn btn-ghost h-8 px-3 text-[13px] disabled:opacity-40">Move down</button>
-              <button type="button" @click="removeActiveInject()"
+              <button type="button" @click="removeActiveInject()" data-testid="remove-inject"
                       class="btn btn-ghost h-8 px-3 text-[13px]"
                       style="color:#b91c1c;">Remove</button>
             </div>
@@ -529,7 +571,7 @@
                              class="block smallcaps text-muted mb-1">Option ID</label>
                       <input :id="fieldId('option-id', activeInject._key, opt._key)" type="text"
                              x-model="opt.id"
-                             @change="opt.id = normalizeId(opt.id, nextOptionId(activeInject))"
+                             @change="commitOptionId(activeInject, opt)"
                              placeholder="opt_01" aria-describedby="inject-progression-help"
                              class="scenario-field compact mono"
                              data-testid="option-id" />
@@ -701,7 +743,7 @@
     </aside>
   </div>
 
-  <div class="flex flex-wrap gap-3 pt-5 pb-8">
+  <div class="scenario-actions flex flex-wrap gap-3 pt-5 pb-8">
     <button @click="save()" :disabled="saving || blockingIssues.length > 0" type="button"
             class="btn btn-primary h-9 px-5 text-[13px] disabled:opacity-50 disabled:cursor-not-allowed"
             data-testid="scenario-save-bottom">

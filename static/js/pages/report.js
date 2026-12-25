@@ -16,6 +16,7 @@ document.addEventListener('alpine:init', () => {
     summaryDrafting: false,
     summarySaving: false,
     summarySaved: false,
+    summarySavedTimeout: null,
     // ws lifecycle (managed by DT.connectExerciseWs)
     ws: null,
     wsConnected: false,
@@ -25,7 +26,7 @@ document.addEventListener('alpine:init', () => {
 
     async init() {
       await this.load();
-      this.connectWs();
+      if (!this.destroyed) this.connectWs();
     },
 
     async load() {
@@ -114,8 +115,10 @@ document.addEventListener('alpine:init', () => {
       this.summarySaving = false;
       if (r && r.ok) {
         this.summary = await r.json();
+        if (this.destroyed) return;
         this.summarySaved = true;
-        setTimeout(() => { this.summarySaved = false; }, 2500);
+        clearTimeout(this.summarySavedTimeout);
+        this.summarySavedTimeout = setTimeout(() => { this.summarySaved = false; }, 2500);
       } else {
         this.error = 'Could not save the summary.';
       }
@@ -125,7 +128,12 @@ document.addEventListener('alpine:init', () => {
 
     destroy() {
       this.destroyed = true;
-      if (this.ws) try { this.ws.close(); } catch { /* noop */ }
+      clearTimeout(this.summarySavedTimeout);
+      if (this.ws) {
+        this.ws.onclose = null;
+        try { this.ws.close(); } catch { /* noop */ }
+        this.ws = null;
+      }
       if (this.pingInterval) clearInterval(this.pingInterval);
       if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
     },

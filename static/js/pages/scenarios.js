@@ -15,6 +15,30 @@ function normalizeId(value, fallback) {
   return normalized || fallback;
 }
 
+async function scenarioError(response, fallback) {
+  if (!response) return fallback;
+  const data = await response.json().catch(() => null);
+  const detail = data?.detail;
+  const errors = Array.isArray(detail) ? detail : [detail];
+  return errors.map(error => {
+    if (typeof error === 'string') return error;
+    if (typeof error?.msg !== 'string') return '';
+    const path = Array.isArray(error.loc) ? error.loc.filter(part => part !== 'body').join('.') : '';
+    return path ? `${path}: ${error.msg}` : error.msg;
+  }).filter(Boolean).join(' ') || fallback;
+}
+
+function followScenarioRevision(previousId, revisionId) {
+  const url = new URL(window.location.href);
+  // A soft navigation may have completed while the save was in flight.
+  if (url.pathname !== `/scenarios/${previousId}/edit`) return;
+  url.pathname = `/scenarios/${revisionId}/edit`;
+  window.history.replaceState(window.history.state, '', url.href);
+  document.dispatchEvent(new CustomEvent('dt:soft-navigated', {
+    detail: { path: url.pathname, url: url.href },
+  }));
+}
+
 function makeOption(id) {
   return {
     _key: scenarioKey(),
@@ -86,8 +110,7 @@ document.addEventListener('alpine:init', () => {
         this.importSuccess = 'Scenario imported successfully.';
         await this.load();
       } else {
-        const data = resp ? await resp.json() : null;
-        this.importError = (data && data.detail) || 'Import failed.';
+        this.importError = await scenarioError(resp, 'Import failed.');
       }
       event.target.value = '';
     },
@@ -237,7 +260,7 @@ document.addEventListener('alpine:init', () => {
       const normalized = this.normalizeDefinition(def || {});
       this.form = normalized;
       this.tagsInput = (normalized.tags || []).join(', ');
-      this.activeInjectKey = normalized.injects[0]?._key || null;
+      this.activeInjectKey = normalized.injects[0]?._key ?? null;
       this.activePanel = 'scenario';
     },
 
@@ -290,6 +313,7 @@ document.addEventListener('alpine:init', () => {
         content: inj?.content || '',
         target_teams: inj?.target_teams || [],
         sequence_order: inj?.sequence_order || index + 1,
+        release_at_minutes: inj?.release_at_minutes ?? null,
         next_inject_id: inj?.next_inject_id || null,
         options: (inj?.options || []).map((opt, optIndex) => this.normalizeOption(opt, optIndex)),
         expected_actions: expectedActions,
@@ -314,6 +338,8 @@ document.addEventListener('alpine:init', () => {
     },
 
     get tagsList() {
+      // Imported JSON can contain a comma inside one tag.
+      if (this.tagsInput === this.form.tags.join(', ')) return this.form.tags;
       return this.tagsInput.split(',').map(t => t.trim()).filter(Boolean);
     },
 
@@ -410,10 +436,15 @@ document.addEventListener('alpine:init', () => {
         if (inj.next_inject_id && !injectIds.includes(inj.next_inject_id)) {
           issues.push({ type: 'error', target: 'injects', key: inj._key, text: `${inj.id || 'An inject'} points to missing inject "${inj.next_inject_id}".` });
         }
+        const optionIds = new Set();
         for (const opt of (inj.options || [])) {
-          if (!opt.id) {
+          const id = String(opt.id || '').trim();
+          if (!id) {
             issues.push({ type: 'error', target: 'injects', key: inj._key, text: `${inj.id || 'An inject'} has a branch option without an ID.` });
+          } else if (optionIds.has(id)) {
+            issues.push({ type: 'error', target: 'injects', key: inj._key, text: `${inj.id} has duplicate option ID "${id}".` });
           }
+          optionIds.add(id);
           if (!opt.label.trim()) {
             issues.push({ type: 'warn', target: 'injects', key: inj._key, text: `${inj.id || 'An inject'} has an unlabeled branch option.` });
           }
@@ -508,15 +539,27 @@ document.addEventListener('alpine:init', () => {
     },
 
     ensureActiveInject() {
-      if (!this.activeInjectKey && this.form.injects[0]) this.activeInjectKey = this.form.injects[0]._key;
+      if (this.activeInjectKey == null && this.form.injects[0]) this.activeInjectKey = this.form.injects[0]._key;
       if (this.activePanel === 'injects' && !this.activeInject && this.form.injects[0]) {
         this.activeInjectKey = this.form.injects[0]._key;
       }
     },
 
+    showPanel(panel) {
+      this.activePanel = panel;
+      if (!this.$refs?.editor) return;
+      this.$nextTick(() => {
+        const editor = this.$refs.editor;
+        editor.scrollTop = 0;
+        if (window.matchMedia('(max-width: 1180px)').matches) {
+          editor.scrollIntoView({ block: 'start' });
+        }
+      });
+    },
+
     setActiveInject(inj) {
-      this.activePanel = 'injects';
       this.activeInjectKey = inj._key;
+      this.showPanel('injects');
     },
 
     nextSequentialId(prefix, collection) {
@@ -583,7 +626,12 @@ document.addEventListener('alpine:init', () => {
 
     removeActiveInject() {
       const index = this.activeIndex;
-      if (index >= 0) this.removeInject(index);
+      if (index < 0) return;
+      const inject = this.form.injects[index];
+      const label = inject.title.trim() || 'Untitled inject';
+      const id = inject.id ? ` (${inject.id})` : '';
+      if (!confirm(`Remove inject ${index + 1}: "${label}"${id}?\n\nThis also clears any links to this inject.`)) return;
+      this.removeInject(index);
     },
 
     removeInject(i) {
@@ -600,7 +648,7 @@ document.addEventListener('alpine:init', () => {
         this.form.start_inject_id = this.form.injects[0]?.id || '';
       }
       const next = this.form.injects[Math.min(i, this.form.injects.length - 1)];
-      this.activeInjectKey = next?._key || null;
+      this.activeInjectKey = next?._key ?? null;
       if (!next) this.activePanel = 'scenario';
     },
 
@@ -626,6 +674,10 @@ document.addEventListener('alpine:init', () => {
           });
         });
       }
+    },
+
+    commitOptionId(inj, opt) {
+      opt.id = normalizeId(opt.id, this.nextOptionId(inj));
     },
 
     addOption(inj) {
@@ -658,12 +710,8 @@ document.addEventListener('alpine:init', () => {
     },
 
     focusIssue(issue) {
-      if (issue.target === 'scenario') this.activePanel = 'scenario';
-      if (issue.target === 'teams') this.activePanel = 'teams';
-      if (issue.target === 'injects') {
-        this.activePanel = 'injects';
-        if (issue.key) this.activeInjectKey = issue.key;
-      }
+      if (issue.target === 'injects' && issue.key != null) this.activeInjectKey = issue.key;
+      this.showPanel(issue.target);
     },
 
     detectCycle() {
@@ -693,15 +741,18 @@ document.addEventListener('alpine:init', () => {
     },
 
     buildPayload() {
+      // Explicit ID edits update references in the change handlers. Rewriting
+      // imported IDs here would leave team, start and branch references dangling.
       const injects = this.form.injects.map((inj, index) => ({
-        id: normalizeId(inj.id, `inject_${String(index + 1).padStart(2, '0')}`),
+        id: inj.id,
         title: inj.title,
         content: inj.content,
         target_teams: (inj.target_teams || []).filter(Boolean),
         sequence_order: index + 1,
+        release_at_minutes: inj.release_at_minutes ?? null,
         next_inject_id: (inj.options || []).length ? null : (inj.next_inject_id || null),
-        options: (inj.options || []).map((opt, optIndex) => ({
-          id: normalizeId(opt.id, `opt_${String(optIndex + 1).padStart(2, '0')}`),
+        options: (inj.options || []).map(opt => ({
+          id: opt.id,
           label: opt.label,
           next_inject_id: opt.next_inject_id || null,
         })),
@@ -721,7 +772,7 @@ document.addEventListener('alpine:init', () => {
           estimated_duration_minutes: duration > 0 ? duration : null,
         },
         participant_teams: this.form.participant_teams.map(team => ({
-          id: normalizeId(team.id, this.nextTeamId()),
+          id: team.id,
           label: team.label || team.id,
         })),
         start_inject_id,
@@ -731,6 +782,7 @@ document.addEventListener('alpine:init', () => {
     },
 
     async save() {
+      if (this.saving) return;
       this.error = '';
       this.success = '';
       if (this.blockingIssues.length) {
@@ -739,25 +791,31 @@ document.addEventListener('alpine:init', () => {
         return;
       }
       this.saving = true;
-      const payload = this.buildPayload();
-      const url = this.scenarioId ? '/scenarios/' + this.scenarioId : '/scenarios';
-      const method = this.scenarioId ? 'PUT' : 'POST';
-      const r = await apiFetch(url, { method, body: JSON.stringify(payload) });
-      this.saving = false;
-      if (r && r.ok) {
+      try {
+        const payload = this.buildPayload();
+        const url = this.scenarioId ? '/scenarios/' + this.scenarioId : '/scenarios';
+        const method = this.scenarioId ? 'PUT' : 'POST';
+        const r = await apiFetch(url, { method, body: JSON.stringify(payload) });
+        if (!r?.ok) {
+          this.error = await scenarioError(r, 'Save failed.');
+          return;
+        }
         const data = await r.json();
         if (!this.scenarioId) {
           window.location.href = '/scenarios/' + data.id;
+          return;
+        }
+        if (data.id !== this.scenarioId) {
+          const previousId = this.scenarioId;
+          this.scenarioId = data.id;
+          this.success = `Saved as a new revision (#${data.id}). Existing exercises keep the original scenario.`;
+          followScenarioRevision(previousId, data.id);
         } else {
           this.success = 'Saved successfully.';
-          this.applyDefinition(data.definition);
-          this.activePanel = 'scenario';
         }
-      } else if (r) {
-        const data = await r.json();
-        this.error = data.detail || 'Save failed.';
-      } else {
-        this.error = 'Save failed.';
+        this.applyDefinition(data.definition);
+      } finally {
+        this.saving = false;
       }
     },
   }));

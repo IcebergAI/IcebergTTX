@@ -54,9 +54,11 @@ document.addEventListener('alpine:init', () => {
         const d = await me.json();
         this.isF = d.role === 'facilitator';
       }
+      if (this.destroyed) return;
       await this.loadTeamOptions();
+      if (this.destroyed) return;
       await this.load();
-      this.connectWs();
+      if (!this.destroyed) this.connectWs();
     },
 
     async loadTeamOptions() {
