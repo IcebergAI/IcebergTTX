@@ -5,6 +5,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.exercise import Exercise, ExerciseMember, ExerciseState
 from app.models.inject import Inject, InjectState
+from app.models.inject_comment import InjectComment
 from app.models.user import User, UserRole
 from app.services import audit_service
 
@@ -148,13 +149,35 @@ def inject_visible_to(inject: Inject, user: User, group_id: str | None) -> bool:
     Pure, so a list endpoint can resolve the caller's membership once and filter N
     injects without N membership queries (#263).
     """
-    if user.role == UserRole.facilitator:
+    return _inject_visible_to_role(inject, user.role, group_id)
+
+
+def _inject_visible_to_role(inject: Inject, role: str, group_id: str | None) -> bool:
+    if role == UserRole.facilitator:
         return True
     if inject.state not in (InjectState.released, InjectState.resolved):
         return False
-    if user.role == UserRole.observer:
+    if role == UserRole.observer:
         return True
     return inject_matches_group(inject, group_id)
+
+
+def comment_visible_to(
+    comment: InjectComment, inject: Inject | None, role: str, group_id: str | None
+) -> bool:
+    """Use the same effective role and exercise group for HTTP and live threads."""
+    if (
+        inject is None
+        or inject.id != comment.inject_id
+        or inject.exercise_id != comment.exercise_id
+    ):
+        return False
+    if not _inject_visible_to_role(inject, role, group_id):
+        return False
+    if role in (UserRole.facilitator, UserRole.observer):
+        return True
+    # An unassigned thread belongs only to unassigned participants.
+    return role == UserRole.participant and comment.group_id == group_id
 
 
 async def is_inject_visible_to_user(session: AsyncSession, inject: Inject, user: User) -> bool:

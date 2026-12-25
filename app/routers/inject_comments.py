@@ -13,8 +13,8 @@ from app.models.inject_comment import InjectComment
 from app.models.user import User, UserRole
 from app.schemas.api import InjectCommentPublic
 from app.services.access_control import (
+    comment_visible_to,
     exercise_group_for_user,
-    inject_visible_to,
     require_exercise_access,
     require_inject_visible,
     require_operational_mutability,
@@ -35,27 +35,6 @@ SessionDep = Annotated[AsyncSession, Depends(get_session)]
 class CreateInjectCommentRequest(BaseModel):
     inject_id: int
     content: str
-
-
-
-
-def _can_see_comment(
-    comment: InjectComment,
-    user: User,
-    injects: dict[int, Inject],
-    group_id: str | None,
-) -> bool:
-    """Visibility against a pre-resolved inject map and exercise group (#263).
-
-    Both used to be re-fetched per comment — an inject lookup plus an ExerciseMember
-    query for every row in the thread.
-    """
-    inject = injects.get(comment.inject_id)
-    if inject is None or not inject_visible_to(inject, user, group_id):
-        return False
-    if user.role in (UserRole.facilitator, UserRole.observer):
-        return True
-    return comment.group_id == group_id
 
 
 @router.get("", response_model=list[InjectCommentPublic])
@@ -80,7 +59,10 @@ async def list_inject_comments(
         if inject.id is not None
     }
     group_id = await exercise_group_for_user(session, exercise_id, current_user)
-    visible = [c for c in comments if _can_see_comment(c, current_user, injects, group_id)]
+    visible = [
+        c for c in comments
+        if comment_visible_to(c, injects.get(c.inject_id), current_user.role, group_id)
+    ]
     return await comment_payloads(session, visible)
 
 
