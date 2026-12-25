@@ -234,8 +234,9 @@ auto-releases that many minutes after the exercise **starts**.
 
 **What the facilitator sees** — `detect` is released by hand as usual. `escalate` shows a
 live **countdown** in the inject tree and releases itself 30 minutes after the exercise
-started. The facilitator can still hit **Release** to bring it forward, or cancel the
-schedule to make it manual again.
+started if the team has reached it. Use **Clear** before starting to make it manual.
+After launch the schedule is fixed, but **Release** can bring it forward once the team
+has reached it.
 
 !!! note "A timer says *when*, the branch still says *whether*"
     A schedule never jumps the participants' choices. `escalate` is on the team's path

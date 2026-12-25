@@ -510,6 +510,48 @@ def test_facilitator_console_renders(page: Page):
     expect(page.locator("body")).to_contain_text("Injects")
 
 
+def test_console_schedule_freeze_and_runtime_retry(page: Page):
+    login_facilitator(page)
+    exercise_id = _make_exercise(page, _make_scenario(page))
+    path = f"/exercises/{exercise_id}"
+    page.goto(f"{BASE}{path}/facilitate")
+    rows = page.get_by_test_id("facilitator-pane-injects").locator(".node")
+    seeded = rows.filter(has_text="Initial Alert")
+    clock = "Schedule an automatic release"
+    seeded.get_by_role("button", name=clock).click()
+    seeded.get_by_role("spinbutton").fill("30")
+    seeded.get_by_role("button", name="Set", exact=True).click()
+    expect(seeded.get_by_role("button", name="Clear")).to_be_visible()
+    page.get_by_role("button", name="Start", exact=True).click()
+    expect(seeded.get_by_text("Schedule fixed at launch")).to_be_visible()
+    expect(seeded.get_by_role("button", name=clock)).to_be_hidden()
+    expect(seeded.get_by_role("button", name="Clear")).to_be_hidden()
+    expect(seeded.get_by_role("button", name="Release", exact=True)).to_be_enabled()
+
+    created = api_post(page, f"{path}/injects", {"title": "Runtime update", "content": "News"})
+    assert created.status == 201
+    page.reload()
+    runtime = rows.filter(has_text="Runtime update")
+    runtime.get_by_role("button", name=clock).click()
+    minutes = runtime.get_by_role("spinbutton")
+    minutes.fill("45")
+    page.route(
+        "**/injects/*/schedule",
+        lambda route: route.fulfill(status=409, json={"detail": "Schedule conflict"}),
+        times=1,
+    )
+    save = runtime.get_by_role("button", name="Set", exact=True)
+    save.click()
+    expect(runtime.get_by_role("alert")).to_contain_text("Schedule conflict")
+    expect(minutes).to_have_value("45")
+    save.click()
+    clear = runtime.get_by_role("button", name="Clear")
+    expect(clear).to_be_visible()
+    expect(runtime.get_by_role("alert")).to_be_hidden()
+    clear.click()
+    expect(clear).to_be_hidden()
+
+
 def test_console_navigation_and_live_rail_after_pause(page: Page):
     login_facilitator(page)
     exercise_id = _make_exercise(page, _make_scenario(page))

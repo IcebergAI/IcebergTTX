@@ -177,7 +177,7 @@
                     </div>
                     <div x-show="inj.state === 'pending'" class="flex items-center gap-1.5 shrink-0">
                       <!-- Icon-only: the row is 330px and the title has to win. -->
-                      <button @click="toggleSchedule(inj)"
+                      <button x-show="canSchedule(inj)" @click="toggleSchedule(inj)"
                               class="fac-console__release-control btn btn-ghost px-0"
                               data-dense-control
                               :class="scheduleOpen[inj.id] && 'is-open'"
@@ -200,23 +200,29 @@
 
                   <!-- Scheduling (#116) is a per-inject reveal, not a permanent
                        fixture of every pending row — most releases are manual. -->
-                  <div x-show="inj.state === 'pending' && scheduleOpen[inj.id]" x-cloak
+                  <div x-show="canSchedule(inj) && scheduleOpen[inj.id]" x-cloak
                        class="mt-2 pt-2 border-t flex flex-wrap items-center gap-1.5"
                        style="border-color: var(--rule);">
                     <label class="smallcaps text-muted" :for="'sched-' + inj.id">Release at</label>
                     <input type="number" min="0" step="1"
                            :id="'sched-' + inj.id"
-                           x-model="scheduleDraft[inj.id]"
+                           x-model="scheduleDraft[inj.id]" :disabled="scheduleSaving[inj.id]"
                            :placeholder="schedulePlaceholder(inj)"
                            class="w-16 h-9 rounded-md ring-rule px-2 text-[11.5px] mono bg-surface" />
                     <span class="mono text-[10.5px] text-faint">min from start</span>
-                    <button @click="saveSchedule(inj)"
+                    <button @click="saveSchedule(inj)" :disabled="scheduleSaving[inj.id]"
                             class="fac-console__release-control btn btn-ghost px-2.5 text-[11.5px] ml-auto"
                             data-dense-control>Set</button>
                     <button x-show="isScheduled(inj)" @click="cancelSchedule(inj)"
+                            :disabled="scheduleSaving[inj.id]"
                             class="fac-console__release-control btn btn-ghost px-2.5 text-[11.5px] text-crit"
                             data-dense-control>Clear</button>
                   </div>
+
+                  <p x-show="isScheduled(inj) && scheduleFrozen(inj)" x-cloak
+                     class="mt-1 text-[11.5px] text-muted">Schedule fixed at launch</p>
+                  <p x-show="scheduleErrors[inj.id]" x-cloak role="alert"
+                     class="mt-1 text-[11.5px] text-crit" x-text="scheduleErrors[inj.id]"></p>
 
                   <!-- Expected actions (from scenario definition) -->
                   <template x-if="inj.state === 'released' && nodeMap[inj.scenario_node_id] && nodeMap[inj.scenario_node_id].expected_actions && nodeMap[inj.scenario_node_id].expected_actions.length">

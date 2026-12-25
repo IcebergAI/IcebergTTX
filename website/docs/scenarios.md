@@ -98,9 +98,9 @@ The builder is a three-pane workspace:
 :   Optional. **Auto-releases** this inject that many minutes after the exercise
     starts, instead of waiting for the facilitator. The console shows a live
     countdown, and the clock is **pause-aware** — pausing defers the timer and
-    resuming re-arms it with the remaining offset. The facilitator can still
-    release it early or cancel the schedule. Omit (or `null`) for manual release
-    only, which is the default.
+    resuming re-arms it with the remaining offset. The facilitator can clear
+    the schedule before launch or release the inject early once the team reaches it.
+    Omit (or `null`) for manual release only, which is the default.
 
 `expected_actions`
 :   Evaluator cues shown alongside responses in the facilitator console (and used

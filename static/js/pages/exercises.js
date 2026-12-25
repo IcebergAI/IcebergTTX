@@ -407,6 +407,8 @@ document.addEventListener('alpine:init', () => {
     destroyed: false,
     _nowMs: 0,              // ticked every 1s so the pause-aware clock/countdowns re-render (#116)
     clockInterval: null,
+    scheduleErrors: {},
+    scheduleSaving: {},
     scheduleDraft: {},      // per-inject offset-minutes input model
     scheduleOpen: {},       // per-inject id → is the Schedule reveal expanded
 
@@ -633,10 +635,26 @@ document.addEventListener('alpine:init', () => {
       return inj.release_offset_minutes == null ? 'min' : inj.release_offset_minutes + 'm';
     },
 
+    scheduleFrozen(inj) {
+      // A second console may have seen the draft start over WS before reloading
+      // its provenance. Only new, exact launches can leave the draft state.
+      const provenance = this.exercise?.launch_provenance;
+      return inj.created_during_run === false && (provenance === 'exact' ||
+        (provenance === 'pending' && ['active', 'paused'].includes(this.exState)));
+    },
+
+    canSchedule(inj) {
+      return inj.state === 'pending' && this.exState !== 'completed' && !this.scheduleFrozen(inj);
+    },
+
     async saveSchedule(inj) {
       const raw = this.scheduleDraft[inj.id];
-      const minutes = (raw === '' || raw == null) ? null : parseInt(raw, 10);
-      await this._patchSchedule(inj, (minutes != null && !Number.isNaN(minutes) && minutes >= 0) ? minutes : null);
+      const minutes = Number(raw);
+      if (raw == null || String(raw).trim() === '' || !Number.isSafeInteger(minutes) || minutes < 0) {
+        this.scheduleErrors[inj.id] = 'Enter a whole number of minutes from zero upwards.';
+        return;
+      }
+      await this._patchSchedule(inj, minutes);
     },
 
     async cancelSchedule(inj) {
@@ -644,15 +662,29 @@ document.addEventListener('alpine:init', () => {
     },
 
     async _patchSchedule(inj, minutes) {
-      const r = await apiFetch(`/exercises/${exerciseId}/injects/${inj.id}/schedule`, {
-        method: 'PATCH',
-        body: JSON.stringify({ release_offset_minutes: minutes }),
-      });
-      if (r && r.ok) {
+      if (!this.canSchedule(inj) || this.scheduleSaving[inj.id]) return;
+      this.scheduleSaving[inj.id] = true;
+      this.scheduleErrors[inj.id] = '';
+      try {
+        const r = await apiFetch(`/exercises/${exerciseId}/injects/${inj.id}/schedule`, {
+          method: 'PATCH',
+          body: JSON.stringify({ release_offset_minutes: minutes }),
+        });
+        if (!r) throw new Error('No response');
+        if (!r.ok) {
+          const error = await r.json().catch(() => null);
+          const detail = typeof error?.detail === 'string' ? error.detail : 'Refresh and try again.';
+          this.scheduleErrors[inj.id] = 'Schedule change failed. ' + detail;
+          return;
+        }
         const updated = await r.json();
         const idx = this.injects.findIndex(i => i.id === updated.id);
         if (idx !== -1) this.injects[idx] = { ...this.injects[idx], ...updated };
         this.scheduleDraft = { ...this.scheduleDraft, [inj.id]: '' };
+      } catch {
+        this.scheduleErrors[inj.id] = 'Could not confirm the schedule change. Refresh to check the current schedule.';
+      } finally {
+        this.scheduleSaving[inj.id] = false;
       }
     },
 

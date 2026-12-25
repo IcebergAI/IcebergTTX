@@ -388,6 +388,30 @@ async def test_releasing_early_leaves_a_harmless_job(
 # ── Runtime schedule editing (PATCH) ──────────────────────────────────────────
 
 
+async def test_exact_launch_freezes_seeded_schedule_but_allows_early_release(
+    client: AsyncClient, facilitator_token: str, participant_token: str,
+    session: AsyncSession, facilitator: User, participant: User,
+):
+    exercise = await _make_exercise(session, facilitator, participant, active=True)
+    path = f"/api/exercises/{exercise.id}/injects"
+    headers = AUTH(facilitator_token)
+    seeded, = (await client.get(path, headers=headers)).json()
+    assert seeded["created_during_run"] is False
+    inject = f"{path}/{seeded['id']}"
+    for offset in (45, None):
+        response = await client.patch(
+            f"{inject}/schedule", json={"release_offset_minutes": offset}, headers=headers,
+        )
+        assert response.status_code == 409
+        assert "frozen" in response.json()["detail"]
+    early = await client.post(f"{inject}/release", headers=headers)
+    assert early.status_code == 200
+    assert early.json()["release_offset_minutes"] == 30
+    visible = await client.get(inject, headers=AUTH(participant_token))
+    assert visible.status_code == 200
+    assert "created_during_run" not in visible.json()
+
+
 async def test_schedule_patch_enqueues_against_the_new_offset(
     client: AsyncClient, facilitator_token: str, session: AsyncSession,
     active_exercise: Exercise,
@@ -398,6 +422,7 @@ async def test_schedule_patch_enqueues_against_the_new_offset(
         headers=AUTH(facilitator_token),
     )
     assert created.status_code == 201
+    assert created.json()["created_during_run"] is True
     inject_id = created.json()["id"]
 
     r = await client.patch(

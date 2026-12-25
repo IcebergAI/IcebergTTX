@@ -270,6 +270,7 @@ async def inject_payload(
         resolved_by=inject.resolved_by,
         resolution_reason=inject.resolution_reason,
         release_offset_minutes=inject.release_offset_minutes,
+        created_during_run=inject.created_during_run if include_progression else None,
         options=await _inject_options(
             session,
             inject,
