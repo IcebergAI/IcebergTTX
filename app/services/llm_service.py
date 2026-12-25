@@ -67,7 +67,10 @@ _SUMMARY_SYSTEM = (
 
 
 def _scenario_summary(definition) -> str:
-    teams = ", ".join(t.label for t in definition.participant_teams) or "All participants"
+    teams = json.dumps(
+        [{"id": team.id, "label": team.label} for team in definition.participant_teams],
+        ensure_ascii=False,
+    )
     return (
         f"Scenario: {definition.title}\n"
         f"{definition.description or ''}\n"
@@ -252,7 +255,9 @@ async def _suggest_inject_result(session, response, inject, exercise, definition
         "Suggest a follow-up inject. Reply as JSON with keys: "
         "\"title\" (short string), "
         "\"content\" (inject body text), "
-        "\"target_teams\" (list of team id strings from the scenario, or null for all teams)."
+        '"target_teams" (a non-empty list of exact, case-sensitive id values from Participant '
+        'teams, never labels, or null to address all participants). If there are no teams, '
+        'use null.'
     )
 
     text = await _call(provider, _SUGGESTION_SYSTEM, cached, user_prompt)
@@ -263,6 +268,8 @@ async def _suggest_inject_result(session, response, inject, exercise, definition
         output = SuggestedInjectOutput(
             title="Follow-up inject",
             content=(text.strip() or "Provider returned invalid suggestion")[:_MAX_LLM_TEXT],
+            # A fallback body must never turn a targeted suggestion into a broadcast.
+            target_teams=data.get("target_teams"),
         )
     target_teams = _validated_suggested_target_teams(output.target_teams, definition)
     suggested = SuggestedInject(

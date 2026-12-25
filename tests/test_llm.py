@@ -195,6 +195,14 @@ async def test_suggest_inject_stores_suggestion(
     assert replay_created is False
     assert replayed.id == suggested.id
     provider.complete.assert_awaited_once()
+    _, context, prompt, _ = provider.complete.await_args.args
+    catalog = context.split("Participant teams: ", 1)[1].splitlines()[0]
+    assert json.loads(catalog) == [
+        {"id": "it_ops", "label": "IT Ops"},
+        {"id": "legal", "label": "Legal"},
+    ]
+    assert "case-sensitive id values" in prompt
+    assert "never labels" in prompt
     assert suggested.id is not None
     assert suggested.exercise_id == active_exercise.id
     assert suggested.title == "Ransomware Note Found"
@@ -202,8 +210,18 @@ async def test_suggest_inject_stores_suggestion(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"title": "Update", "target_teams": ["unknown"]}, "not in this scenario"),
+        ({"title": "Update", "target_teams": ["IT Ops"]}, "not in this scenario"),
+        ({"title": "Update", "target_teams": "it_ops"}, "target_teams"),
+        ({"target_teams": ["unknown"]}, "not in this scenario"),
+    ],
+)
 async def test_suggest_inject_rejects_unknown_provider_target_teams(
-    session: AsyncSession, facilitator: User, sample_scenario, active_exercise: Exercise
+    session: AsyncSession, facilitator: User, sample_scenario, active_exercise: Exercise,
+    payload, error,
 ):
     from app.models.inject import Inject, InjectState
     from app.models.response import Response
@@ -236,10 +254,8 @@ async def test_suggest_inject_rejects_unknown_provider_target_teams(
 
     with patch(
         "app.services.llm_service.active_provider",
-        return_value=_fake_provider(
-            '{"title":"Unsafe","content":"x","target_teams":["unknown"]}'
-        ),
-    ), pytest.raises(ValueError, match="not in this scenario"):
+        return_value=_fake_provider(json.dumps({"content": "Update", **payload})),
+    ), pytest.raises(ValueError, match=error):
         await suggest_inject(session, response, inject, active_exercise, definition)
 
 
