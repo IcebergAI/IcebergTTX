@@ -30,6 +30,7 @@ from app.models import (  # noqa: F401
     inject_comment,
     launch_snapshot,
     llm_settings,
+    preparation,
     proxy_settings,
     rate_limit,
     report_summary,
@@ -65,6 +66,9 @@ from app.routers import (
 )
 from app.routers import (
     oidc_settings as oidc_settings_router,
+)
+from app.routers import (
+    preparation as preparation_router,
 )
 from app.routers import (
     proxy as proxy_router,
@@ -164,9 +168,9 @@ async def _load_oidc_config() -> None:
 
     from app.database import engine
     from app.services import oidc_settings_service
-
     async with AsyncSession(engine) as session:
         await oidc_settings_service.refresh_cache(session)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -320,6 +324,7 @@ app.include_router(scenarios.router, prefix="/api")
 app.include_router(settings_router.router, prefix="/api")
 app.include_router(exercises.router, prefix="/api")
 app.include_router(improvements.router, prefix="/api")
+app.include_router(preparation_router.router, prefix="/api")
 app.include_router(injects.router, prefix="/api")
 app.include_router(inject_comments.router, prefix="/api")
 app.include_router(responses.router, prefix="/api")
