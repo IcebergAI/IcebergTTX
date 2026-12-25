@@ -21,8 +21,8 @@ if TYPE_CHECKING:
     from app.config import LLMProviderConfig
 
 
-# One provider attempt per completion. The queue owns retries, and the worker
-# bounds the whole call even if individual SDK reads keep making progress.
+# One provider attempt per completion. The worker bounds the whole call
+# even if individual SDK reads keep making progress.
 COMPLETION_TIMEOUT_SECONDS = 60
 
 

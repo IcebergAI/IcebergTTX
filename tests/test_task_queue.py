@@ -149,6 +149,40 @@ async def test_a_rejected_enqueue_leaves_the_transaction_usable(session: AsyncSe
     assert len(await _jobs(session, task_queue.TASK_RELEASE_INJECT)) == 1
 
 
+@pytest.mark.parametrize(
+    "task,key",
+    [
+        (task_queue.TASK_ASSESS_RESPONSE, "assess:121"),
+        (task_queue.TASK_GENERATE_SUMMARY, "summary:808"),
+    ],
+)
+async def test_claimed_ai_job_suppresses_duplicate_until_finished(session, task, key):
+    queue = "test_ai_single_flight"
+
+    async def enqueue():
+        return await task_queue.defer_job_once(session, task, queueing_lock=key, queue=queue)
+
+    assert await enqueue()
+    conn = await session.connection()
+    worker = await conn.scalar(text("SELECT worker_id FROM procrastinate_register_worker_v1()"))
+    claim = text(
+        "SELECT id FROM procrastinate_fetch_job_v2(ARRAY[CAST(:queue AS varchar)], :worker)"
+    )
+    job = await conn.scalar(claim, {"queue": queue, "worker": worker})
+    assert job is not None
+    assert not await enqueue()
+
+    # A worker can disappear. There must be no waiting twin to prevent recovery.
+    await conn.execute(
+        text("SELECT procrastinate_retry_job_v2(:id, now(), NULL, NULL, NULL)"), {"id": job}
+    )
+    assert await conn.scalar(claim, {"queue": queue, "worker": worker}) == job
+    await conn.execute(
+        text("SELECT procrastinate_finish_job_v1(:id, 'failed', false)"), {"id": job}
+    )
+    assert await enqueue()
+
+
 async def test_distinct_locks_do_not_block_each_other(session: AsyncSession):
     assert await task_queue.defer_job_once(
         session, task_queue.TASK_ASSESS_RESPONSE, queueing_lock="assess:1", args={}

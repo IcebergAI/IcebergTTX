@@ -20,7 +20,11 @@ from app.services.access_control import (
     require_operational_mutability,
 )
 from app.services.inject_service import get_inject_or_404
-from app.services.llm_service import assessment_payload, queue_llm_pipeline
+from app.services.llm_service import (
+    assessment_payload,
+    assessment_pipeline_complete,
+    queue_llm_pipeline,
+)
 from app.services.progression_service import progression_snapshot
 from app.services.response_service import (
     response_next_inject_suggestions_bulk,
@@ -163,16 +167,7 @@ async def trigger_assess(
     r = await session.get(Response, response_id)
     if not r or r.exercise_id != exercise_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Response not found")
-    existing = (
-        await session.exec(
-            select(ResponseAssessment).where(ResponseAssessment.response_id == response_id)
-        )
-    ).first()
-    if existing is not None:
-        if r.assessment_id != existing.id:
-            r.assessment_id = existing.id
-            session.add(r)
-            await session.commit()
+    if await assessment_pipeline_complete(session, r):
         return {"detail": "Assessment already exists"}
     queued = await queue_llm_pipeline(session, response_id, r.inject_id, exercise_id)
     await session.commit()

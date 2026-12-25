@@ -30,7 +30,7 @@ manifests.
 - **Participant responses** — branch decisions require an explicit choice; injects can require that choice alone or choice plus free-text reasoning
 - **Team comment threads** — participants discuss released injects in group-scoped comment threads
 - **Simulated communications** — two-pane inbox/outbox for regulatory, press, and executive comms, with per-user read receipts and an unread badge
-- **LLM assessment** — a pluggable AI backend (Anthropic, Bedrock, OpenAI, Ollama, or Gemini) evaluates participant decisions and suggests follow-up injects
+- **LLM assessment** — a pluggable AI backend (Anthropic, Bedrock, OpenAI, Ollama, or Gemini) evaluates participant decisions and suggests follow-up injects. [Worker limits and recovery](website/docs/deployment.md#ai-jobs-and-exercise-timing) cover timeouts and partial results.
 - **After-action review** — a merged chronological timeline, a shareable generated report (HTML / Markdown, with an optional AI-drafted executive summary), and facilitator debrief notes
 - **Role-based access** — facilitator, participant, and observer roles (self-registration creates a participant and can be disabled entirely with `REGISTRATION_ENABLED=false`; elevation is out-of-band)
 - **Role preview** — facilitators can view the app as a participant or observer without changing accounts

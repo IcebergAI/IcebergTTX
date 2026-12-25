@@ -165,25 +165,72 @@ def _validated_suggested_target_teams(value: object, definition) -> list[str] | 
     return validate_team_ids(value, definition, field="LLM target_teams")
 
 
+async def _existing_assessment(session, response, *, repair=False):
+    """The unique response_id is authoritative even if a legacy pointer is missing."""
+    from app.models.assessment import ResponseAssessment
+
+    existing = (
+        await session.exec(
+            select(ResponseAssessment).where(ResponseAssessment.response_id == response.id)
+        )
+    ).one_or_none()
+    if repair and existing is not None and response.assessment_id != existing.id:
+        response.assessment_id = existing.id
+        await session.commit()
+    return existing
+
+
+async def _existing_suggestion(session, response_id):
+    from app.models.suggested_inject import SuggestedInject
+
+    # A facilitator's rejection or approval is final too.
+    return (
+        await session.exec(
+            select(SuggestedInject).where(SuggestedInject.triggered_by_response_id == response_id)
+        )
+    ).one_or_none()
+
+
+def _needs_suggestion(definition, inject) -> bool:
+    from app.services.scenario_service import get_inject_node
+
+    if not definition or not inject.scenario_node_id:
+        return False
+    node = get_inject_node(definition, inject.scenario_node_id)
+    return bool(node and node.free_text_response)
+
+
+async def assessment_pipeline_complete(session: AsyncSession, response) -> bool:
+    """Manual retries should enqueue only unfinished work for the launched scenario."""
+    from app.models.inject import Inject
+    from app.services.scenario_service import definition_for_exercise
+
+    if await _existing_assessment(session, response, repair=True) is None:
+        return False
+    if await _existing_suggestion(session, response.id) is not None or active_provider() is None:
+        return True
+    inject = await session.get(Inject, response.inject_id)
+    if not inject or inject.exercise_id != response.exercise_id or not inject.scenario_node_id:
+        return True
+    definition = await definition_for_exercise(session, response.exercise_id)
+    return not _needs_suggestion(definition, inject)
+
+
 async def _assess_response_result(session, response, inject, definition, *, worker_owned=False):
     """Return the assessment plus whether this invocation created it."""
+    existing = await _existing_assessment(session, response, repair=worker_owned)
+    if existing is not None:
+        return existing, False
+    return await _create_assessment(
+        session, response, inject, definition, worker_owned=worker_owned
+    )
+
+
+async def _create_assessment(session, response, inject, definition, *, worker_owned):
     from app.models.assessment import ResponseAssessment
 
     response_id = response.id
     assert response_id is not None
-    if response.assessment_id is not None:
-        existing = await session.get(ResponseAssessment, response.assessment_id)
-        if existing is not None:
-            return existing, False
-
-    existing = (
-        await session.exec(
-            select(ResponseAssessment).where(ResponseAssessment.response_id == response_id)
-        )
-    ).one_or_none()
-    if existing is not None:
-        return existing, False
-
     provider = active_provider()
     if provider is None:
         return None, False
@@ -283,13 +330,7 @@ async def _suggest_inject_result(
 
     response_id = response.id
     assert response_id is not None
-    existing = (
-        await session.exec(
-            select(SuggestedInject).where(
-                SuggestedInject.triggered_by_response_id == response_id
-            )
-        )
-    ).first()
+    existing = await _existing_suggestion(session, response_id)
     if existing is not None:
         return existing, False
 
@@ -342,13 +383,7 @@ async def _suggest_inject_result(
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        existing = (
-            await session.exec(
-                select(SuggestedInject).where(
-                    SuggestedInject.triggered_by_response_id == response_id
-                )
-            )
-        ).one_or_none()
+        existing = await _existing_suggestion(session, response_id)
         if existing is not None:
             return existing, False
         raise
@@ -371,9 +406,11 @@ async def suggest_inject(session, response, inject, exercise, definition):
 async def run_llm_pipeline(response_id: int, inject_id: int, exercise_id: int) -> None:
     """Background task: assess response and optionally suggest a follow-up inject."""
     try:
-        await _run_llm_pipeline(response_id, inject_id, exercise_id)
+        return await _run_llm_pipeline(response_id, inject_id, exercise_id)
     except Exception:
-        logger.exception("LLM pipeline failed for response %d", response_id)
+        failure = RuntimeError("LLM assessment pipeline failed")
+    # Raise outside the handler so the queue cannot log the original exception chain.
+    raise failure
 
 
 async def queue_llm_pipeline(
@@ -381,10 +418,8 @@ async def queue_llm_pipeline(
 ) -> bool:
     """Queue one assessment per response; return whether a job was created.
 
-    De-duplication is a queueing lock rather than a process-local set (#213): an
-    automatic trigger on one replica and a facilitator's manual re-trigger on another
-    would otherwise each buy a provider call. The persisted-assessment check inside the
-    pipeline remains the backstop for a job that runs after one already succeeded.
+    One key covers pending and running work across replicas (#213). A manual
+    retry after failure reuses any assessment or suggestion already saved.
     """
     from app.services import task_queue
 
@@ -401,7 +436,6 @@ async def queue_llm_pipeline(
 
 
 async def _run_llm_pipeline(response_id: int, inject_id: int, exercise_id: int) -> None:
-    from app.models.assessment import ResponseAssessment
     from app.models.exercise import Exercise
     from app.models.inject import Inject
     from app.models.response import Response
@@ -426,21 +460,9 @@ async def _run_llm_pipeline(response_id: int, inject_id: int, exercise_id: int) 
         ):
             return
 
-        # A completed assessment makes retries idempotent. Also repair the legacy
-        # two-commit failure mode where the assessment row exists but Response was
-        # never updated to point at it.
-        existing = (
-            await session.exec(
-                select(ResponseAssessment).where(ResponseAssessment.response_id == response_id)
-            )
-        ).first()
-        if existing is not None:
-            if response.assessment_id != existing.id:
-                response.assessment_id = existing.id
-                session.add(response)
-                await session.commit()
-            return
-
+        # These stages commit independently. A retry can reuse the assessment
+        # and still owe a suggestion after a failed second provider call.
+        assessment = await _existing_assessment(session, response, repair=True)
         if active_provider() is None:
             logger.info("LLM pipeline skipped: no AI provider configured (LLM_PROVIDER)")
             return
@@ -449,12 +471,14 @@ async def _run_llm_pipeline(response_id: int, inject_id: int, exercise_id: int) 
         if definition is None:
             return
 
-        await _assess_response_result(
-            session, response, inject, definition, worker_owned=True
-        )
-
-        node = next((n for n in definition.injects if n.id == inject.scenario_node_id), None)
-        if node and node.free_text_response:
+        if assessment is None:
+            _, created = await _create_assessment(
+                session, response, inject, definition, worker_owned=True
+            )
+            if not created:
+                # A concurrent winner owns the suggestion. Rollback expired our inputs.
+                return
+        if _needs_suggestion(definition, inject):
             await _suggest_inject_result(
                 session, response, inject, exercise, definition, worker_owned=True
             )
@@ -579,9 +603,11 @@ async def queue_summary_pipeline(session: AsyncSession, exercise_id: int) -> boo
 async def run_summary_pipeline(exercise_id: int) -> None:
     """Background task (#113): draft the after-action executive summary."""
     try:
-        await _run_summary_pipeline(exercise_id)
+        return await _run_summary_pipeline(exercise_id)
     except Exception:
-        logger.exception("Summary pipeline failed for exercise %d", exercise_id)
+        failure = RuntimeError("LLM summary pipeline failed")
+    # Raise outside the handler so the queue cannot log the original exception chain.
+    raise failure
 
 
 async def _run_summary_pipeline(exercise_id: int) -> None:

@@ -135,14 +135,29 @@ async def defer_job(
 async def defer_job_once(
     session: AsyncSession, task_name: str, *, queueing_lock: str, **kwargs: Any
 ) -> bool:
-    """Enqueue unless an identical job is already waiting. True if this call created it.
+    """Create one waiting or running job per key, across replicas.
 
-    The cross-replica replacement for an in-process "is it already running?" set: the
-    queueing lock is a partial unique index over jobs still to do, so the database
-    arbitrates rather than one process's memory. The savepoint is what keeps a losing
-    race from poisoning the caller's transaction — a raw unique violation would abort
-    everything the request had done so far.
+    The queueing index only covers waiting jobs. Serialise requests for this
+    key through commit so a worker claiming the first job cannot open a gap
+    between a concurrent caller's check and insert. No worker holds this lock
+    during a provider call. Keeping the running job unique also lets a stalled
+    worker's job return to the queue without colliding with a waiting twin.
     """
+    connection = await session.connection()
+    await connection.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"icebergttx:enqueue:{queueing_lock}"},
+    )
+    if await connection.scalar(
+        text(
+            "SELECT 1 FROM procrastinate_jobs "
+            "WHERE queueing_lock = :key AND status IN ('todo', 'doing') LIMIT 1"
+        ),
+        {"key": queueing_lock},
+    ):
+        return False
+
+    # Retain the savepoint for producers on an older version during a rollout.
     try:
         async with session.begin_nested():
             await defer_job(session, task_name, queueing_lock=queueing_lock, **kwargs)
